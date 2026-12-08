@@ -7,8 +7,13 @@ import {
   MAX_ATTACHMENTS_PER_POST,
   POSTS_PAGE_SIZE,
 } from './board-types';
-import { CHART_TAGS, REPORT_COMMENT_MAX } from './community-types';
+import { CHART_TAGS, REPORT_COMMENT_MAX, WAIT_OVER } from './community-types';
+import { ARCADE_INFO_KINDS, INFO_DETAIL_MAX, INFO_HOURS_MAX, infoFieldsOf } from './arcade-info-report-types';
+import { REPORT_DETAIL_MAX, REPORT_REASONS, REPORT_TARGETS } from './moderation-types';
+import { isKnownPushEndpoint } from './ops-alert-input';
+import { MAX_QUERY_RADIUS_KM } from './geo';
 import { normalizeDoc, toPlainText } from './rich-text';
+import { parsePaging } from './paging';
 
 /**
  * **`playerId` 는 어느 스키마에도 없습니다.**
@@ -19,6 +24,22 @@ import { normalizeDoc, toPlainText } from './rich-text';
  * 검증된 값으로 취급합니다. 받지 않는 것이 가장 확실한 차단입니다 — 섞어
  * 보내도 zod 가 조용히 버립니다.
  */
+
+/**
+ * DB id 열(PostgreSQL `integer`)이 담을 수 있는 가장 큰 값.
+ *
+ * 이보다 큰 값은 모양만 보면 멀쩡한 양의 정수라 그대로 통과했고, DB 에 가서야
+ * 22003(범위 초과)으로 터져 500 이 됐습니다 — `/api/arcades/2147483648` 한 줄로 누구나
+ * 서버 오류를 만들고 실패 지표에 잡혔습니다. 경로·쿼리·본문의 id 는 전부 여기서 거릅니다.
+ */
+export const MAX_DB_ID = 2_147_483_647;
+
+/** DB id 로 쓸 수 있는 양의 정수인가 (parseId · 쿼리스트링 · 본문 스키마가 함께 씁니다) */
+export function isDbId(n: number): boolean {
+  return Number.isInteger(n) && n > 0 && n <= MAX_DB_ID;
+}
+
+const dbId = z.number().int().positive().max(MAX_DB_ID);
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -35,20 +56,20 @@ const boundedOptionalText = (max: number, subject: string) =>
   z
     .string()
     .trim()
-    .max(max, `${subject} ${max}자까지 쓸 수 있습니다`)
+    .max(max, `${subject} ${max}자까지 쓸 수 있어요`)
     .transform((v) => (v === '' ? null : v))
     .nullable()
     .default(null);
 
 const timeField = optionalText.refine(
   (v) => v === null || TIME_RE.test(v),
-  { message: 'HH:MM 형식이어야 합니다 (예: 10:00)' },
+  { message: '시간은 10:00 처럼 써 주세요' },
 );
 
 export const arcadeInputSchema = z
   .object({
-    name: z.string().trim().min(1, '이름은 필수입니다').max(100),
-    address: z.string().trim().min(1, '주소는 필수입니다').max(200),
+    name: z.string().trim().min(1, '오락실 이름을 써 주세요').max(100),
+    address: z.string().trim().min(1, '주소를 써 주세요').max(200),
     lat: z.number().min(-90).max(90),
     lng: z.number().min(-180).max(180),
     openTime: timeField,
@@ -59,7 +80,7 @@ export const arcadeInputSchema = z
     machines: z
       .array(
         z.object({
-          machineId: z.number().int().positive(),
+          machineId: dbId,
           /**
            * 대수는 이 배열의 길이입니다 (배열 순서 = 1호기, 2호기…).
            * cabinets 를 아예 안 보내면 컨디션 모르는 1대로 봅니다 — 기체 개념이
@@ -71,8 +92,8 @@ export const arcadeInputSchema = z
                 condition: z.number().int().min(1).max(5).nullable().default(null),
               }),
             )
-            .min(1, '기체는 1대 이상이어야 합니다')
-            .max(20, '같은 기종은 20대까지 등록할 수 있습니다')
+            .min(1, '기계는 1대 이상 넣어 주세요')
+            .max(20, '같은 게임은 20대까지 넣을 수 있어요')
             .default([{ condition: null }]),
         }),
       )
@@ -120,12 +141,12 @@ function nicknameField(topic: string, locative: string) {
       .pipe(
         z
           .string()
-          .min(2, `${topic} 2자 이상이어야 합니다`)
-          .max(20, `${topic} 20자까지 쓸 수 있습니다`)
-          .regex(/^[^\s]+$/, `${locative} 공백은 쓸 수 없습니다`)
+          .min(2, `${topic} 2자 이상으로 써 주세요`)
+          .max(20, `${topic} 20자까지 쓸 수 있어요`)
+          .regex(/^[^\s]+$/, `${topic} 띄어쓰기 없이 써 주세요`)
           // 제어·서식 문자(zero-width space 등)는 눈에 안 보여서, 섞어 넣으면
           // 기존 이름과 똑같아 보이는 다른 이름을 만들 수 있습니다.
-          .regex(/^[^\p{Cc}\p{Cf}]+$/u, `${locative} 보이지 않는 문자는 쓸 수 없습니다`),
+          .regex(/^[^\p{Cc}\p{Cf}]+$/u, `${locative} 보이지 않는 글자가 섞여 있어요. 지우고 다시 써 주세요`),
       )
   );
 }
@@ -150,9 +171,9 @@ const emailField = z
   .string({ error: '이메일을 입력해 주세요' })
   .trim()
   .min(1, '이메일을 입력해 주세요')
-  .max(254, '이메일이 너무 깁니다')
+  .max(254, '이메일 주소가 너무 길어요. 다른 주소를 써 주세요')
   .transform((v) => v.toLowerCase())
-  .pipe(z.email('이메일 형식이 올바르지 않습니다'));
+  .pipe(z.email('이메일 주소를 다시 확인해 주세요 (예: you@example.com)'));
 
 export const signupInputSchema = z
   .object({
@@ -165,19 +186,19 @@ export const signupInputSchema = z
     email: emailField,
     password: z
       .string()
-      .min(MIN_PASSWORD_LENGTH, `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상이어야 합니다`)
-      .max(200, '비밀번호는 200자까지 쓸 수 있습니다'),
+      .min(MIN_PASSWORD_LENGTH, `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상으로 정해 주세요`)
+      .max(200, '비밀번호는 200자까지 쓸 수 있어요'),
     // 화면에서도 같은 검사를 하지만, 여기서 빠뜨리면 브라우저를 거치지 않는
     // 요청이 확인 없이 통과합니다.
     passwordConfirm: z.string(),
     // 약관·개인정보처리방침 동의 + 만 14세 이상 확인. 화면의 체크박스 하나가 이 값이고,
     // 브라우저를 거치지 않는 요청이 체크 없이 가입하지 못하게 서버가 다시 봅니다.
     termsAccepted: z.literal(true, {
-      error: '이용약관과 개인정보처리방침에 동의해야 가입할 수 있습니다',
+      error: '이용약관과 개인정보처리방침에 동의하면 가입할 수 있어요',
     }),
   })
   .refine((v) => v.password === v.passwordConfirm, {
-    message: '비밀번호가 서로 다릅니다',
+    message: '두 비밀번호가 달라요. 다시 확인해 주세요',
     path: ['passwordConfirm'],
   });
 
@@ -193,16 +214,16 @@ export const nicknameInputSchema = z
     nickname: nicknameField('닉네임은', '닉네임에'),
     password: z
       .string()
-      .max(200, '비밀번호는 200자까지 쓸 수 있습니다')
+      .max(200, '비밀번호는 200자까지 쓸 수 있어요')
       .optional()
       .transform((v) => (v === '' ? undefined : v))
       .refine((v) => v === undefined || v.length >= MIN_PASSWORD_LENGTH, {
-        message: `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상이어야 합니다`,
+        message: `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상으로 정해 주세요`,
       }),
     passwordConfirm: z.string().optional(),
   })
   .refine((v) => v.password === undefined || v.password === v.passwordConfirm, {
-    message: '비밀번호가 서로 다릅니다',
+    message: '두 비밀번호가 달라요. 다시 확인해 주세요',
     path: ['passwordConfirm'],
   });
 
@@ -223,16 +244,16 @@ export const accountUpdateSchema = z
     nickname: nicknameField('닉네임은', '닉네임에').optional(),
     newPassword: z
       .string()
-      .min(MIN_PASSWORD_LENGTH, `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상이어야 합니다`)
-      .max(200, '비밀번호는 200자까지 쓸 수 있습니다')
+      .min(MIN_PASSWORD_LENGTH, `비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상으로 정해 주세요`)
+      .max(200, '비밀번호는 200자까지 쓸 수 있어요')
       .optional(),
     newPasswordConfirm: z.string().optional(),
   })
   .refine((v) => v.nickname !== undefined || v.newPassword !== undefined, {
-    message: '바꿀 항목이 없습니다',
+    message: '바꿀 내용을 넣어 주세요',
   })
   .refine((v) => v.newPassword === undefined || v.newPassword === v.newPasswordConfirm, {
-    message: '비밀번호가 서로 다릅니다',
+    message: '두 비밀번호가 달라요. 다시 확인해 주세요',
     path: ['newPasswordConfirm'],
   });
 
@@ -240,13 +261,15 @@ export const accountUpdateSchema = z
 // arcadeId 는 경로(/api/arcades/:id/reports)에서 오므로 본문에 받지 않습니다.
 export const reportInputSchema = z
   .object({
-    machineId: z.number().int().positive(),
+    machineId: dbId,
     /** 컨디션 제보가 가리키는 기체. 나머지 종류에서는 무시됩니다 */
-    cabinetId: z.number().int().positive().nullable().default(null),
+    cabinetId: dbId.nullable().default(null),
     // 익명 여부(playerId = null)는 세션이 있는지로 정해집니다 — 제보만은
     // 로그인 없이도 되므로 라우트가 401 대신 null 을 넣습니다.
     kind: z.enum(['presence', 'absence', 'queue', 'condition']),
-    waitCount: z.number().int().min(0).max(99).nullable().default(null),
+    // 화면이 보낼 수 있는 가장 큰 값은 WAIT_OVER("12명+") 입니다. 전에는 DB 상한(99)까지 받아서
+    // 장난 값 하나가 machine_live 의 MAX 로 그대로 떴습니다 (2026-11-25).
+    waitCount: z.number().int().min(0).max(WAIT_OVER).nullable().default(null),
     condition: z.number().int().min(1).max(5).nullable().default(null),
     // 화면에 한 줄로 보이는 메모입니다. 상한이 없으면 TEXT 컬럼에 무제한으로
     // 들어가고, 그 문장이 /live 피드와 챗봇 프롬프트(lib/chat-tools.ts)에 실립니다.
@@ -259,14 +282,14 @@ export const reportInputSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['waitCount'],
-        message: '대기 인원을 입력해 주세요',
+        message: '대기 인원을 골라 주세요',
       });
     }
     if (v.kind === 'condition' && v.condition === null) {
       ctx.addIssue({
         code: 'custom',
         path: ['condition'],
-        message: '컨디션(1~5)을 선택해 주세요',
+        message: '상태를 1~5 중에서 골라 주세요',
       });
     }
     // 컨디션은 기체 1대에 대한 제보다. 어느 기체인지 없이 받으면 2대 중
@@ -275,7 +298,7 @@ export const reportInputSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['cabinetId'],
-        message: '어느 기체인지 골라 주세요',
+        message: '어느 기계인지 골라 주세요',
       });
     }
   })
@@ -288,15 +311,15 @@ export const reportInputSchema = z
 
 // ─── 오락실 리뷰 ─────────────────────────────────────────────
 export const reviewInputSchema = z.object({
-  rating: z.number().int().min(1, '평점은 1~5 입니다').max(5, '평점은 1~5 입니다'),
+  rating: z.number().int().min(1, '별점은 1~5 중에서 골라 주세요').max(5, '별점은 1~5 중에서 골라 주세요'),
   body: z.string().trim().max(1000).transform((v) => (v === '' ? null : v)).nullable().default(null),
 });
 
 // ─── 채보 평가 ───────────────────────────────────────────────
 export const commentInputSchema = z.object({
-  body: z.string().trim().min(2, '평가 내용을 입력해 주세요').max(1000),
+  body: z.string().trim().min(2, '평가를 2자 이상 써 주세요').max(1000),
   // 자유 입력을 막는 이유는 lib/community-types.ts CHART_TAGS 주석 참고.
-  tags: z.array(z.enum(CHART_TAGS)).max(4, '태그는 4개까지 고를 수 있습니다').default([]),
+  tags: z.array(z.enum(CHART_TAGS)).max(4, '태그는 4개까지 고를 수 있어요').default([]),
 });
 
 // ─── 커뮤니티 게시판 ─────────────────────────────────────────
@@ -316,9 +339,9 @@ export const postInputSchema = z
      * 글이 속한 게임. 공지는 비워 둘 수 있습니다 (아래 superRefine) — 모든 탭 맨
      * 위에 붙는 글이라 어느 게시판에 썼는지가 뜻이 없습니다.
      */
-    machineId: z.number().int().positive().nullable().default(null),
-    category: z.string().trim().min(1, '말머리를 골라주세요').max(20),
-    title: z.string().trim().min(2, '제목을 입력해 주세요').max(120),
+    machineId: dbId.nullable().default(null),
+    category: z.string().trim().min(1, '말머리를 골라 주세요').max(20),
+    title: z.string().trim().min(2, '제목을 2자 이상 써 주세요').max(120),
     /**
      * 평문 본문. 서식 있는 글에서는 아래 transform 이 문서에서 다시 만들므로
      * 보내지 않아도 됩니다 (문서가 없는 요청에서만 이 값이 쓰입니다).
@@ -352,13 +375,13 @@ export const postInputSchema = z
   .superRefine((v, ctx) => {
     // 공지가 아닌 글은 반드시 어느 게시판(게임)에 속해야 한다.
     if (v.machineId === null && !isNotice(v.category)) {
-      ctx.addIssue({ code: 'custom', path: ['machineId'], message: '게임을 선택해 주세요' });
+      ctx.addIssue({ code: 'custom', path: ['machineId'], message: '게임을 골라 주세요' });
     }
     if (v.body.length > MAX_BODY) {
       ctx.addIssue({
         code: 'custom',
         path: ['body'],
-        message: `본문은 ${MAX_BODY.toLocaleString('ko-KR')}자까지 쓸 수 있습니다`,
+        message: `본문은 ${MAX_BODY.toLocaleString('ko-KR')}자까지 쓸 수 있어요`,
       });
     }
     const ids = attachmentIdsInBody(v.body);
@@ -366,7 +389,7 @@ export const postInputSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['body'],
-        message: `첨부는 사진·동영상 합쳐 ${MAX_ATTACHMENTS_PER_POST}개까지 붙일 수 있습니다`,
+        message: `사진·동영상은 합쳐서 ${MAX_ATTACHMENTS_PER_POST}개까지 붙일 수 있어요`,
       });
     }
     // 첨부만 있고 글이 없는 것은 허용하지만, 둘 다 비면 막는다.
@@ -389,11 +412,14 @@ export const postCommentInputSchema = z.object({
  * 없으면 남의 브라우저에서 수십 KB짜리 패턴을 보내 DB 를 태울 수 있습니다.
  * 거절하지 않고 자르는 이유 — 이 길이를 넘겨 검색하는 사람은 없어서, 거절은
  * 사람에게는 안 보이고 공격자에게만 재시도 신호가 됩니다.
+ *
+ * 제어 문자는 공백으로 바꿉니다 — NUL 은 PostgreSQL 텍스트에 들어가지 못해 500 이
+ * 됩니다 (lib/arcades.ts searchTokens 와 같은 이유).
  */
 const SEARCH_TERM_MAX = 60;
 
 function searchTerm(searchParams: URLSearchParams): string | null {
-  const raw = searchParams.get('q')?.trim();
+  const raw = searchParams.get('q')?.replace(/\p{Cc}/gu, ' ').trim();
   return raw ? raw.slice(0, SEARCH_TERM_MAX) : null;
 }
 
@@ -403,11 +429,10 @@ export function parsePostQuery(searchParams: URLSearchParams) {
     const raw = searchParams.get(key);
     if (raw === null || raw.trim() === '') return null;
     const n = Number(raw);
-    return Number.isInteger(n) && n > 0 ? n : null;
+    return isDbId(n) ? n : null;
   };
 
   const rawSort = searchParams.get('sort') ?? '';
-  const rawOffset = Number(searchParams.get('offset'));
 
   return {
     // machineId 없음 = '전체' 탭
@@ -417,8 +442,8 @@ export function parsePostQuery(searchParams: URLSearchParams) {
     // playerId(= 내 추천 여부 표시용)는 쿼리스트링이 아니라 세션에서 옵니다.
     // 라우트가 붙입니다 — 받아 주면 남이 무엇을 추천했는지 훑을 수 있습니다.
     q: searchTerm(searchParams),
-    limit: Math.min(int('limit') ?? POSTS_PAGE_SIZE, 100),
-    offset: Number.isInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0,
+    // 쪽 나누기는 모든 목록이 같은 규칙 (lib/paging.ts · 2026-11-30)
+    ...parsePaging(searchParams, { defaultLimit: POSTS_PAGE_SIZE, maxLimit: 100 }),
   };
 }
 
@@ -428,8 +453,11 @@ export function parseReportQuery(searchParams: URLSearchParams) {
     const raw = searchParams.get(key);
     if (raw === null || raw.trim() === '') return null;
     const n = Number(raw);
-    return Number.isInteger(n) && n > 0 ? n : null;
+    return isDbId(n) ? n : null;
   };
+  // 시간 창은 id 가 아니라서 상한이 따로 있어야 합니다 — 수억 시간 전은 DB timestamp
+  // 범위 밖이라 22008 로 터집니다. 10년이면 사실상 '전부' 와 같습니다.
+  const sinceHours = int('sinceHours');
 
   const KINDS = ['presence', 'absence', 'queue', 'condition'] as const;
   const kinds = (searchParams.get('kind') ?? '')
@@ -441,7 +469,7 @@ export function parseReportQuery(searchParams: URLSearchParams) {
     arcadeId: int('arcadeId'),
     machineId: int('machineId'),
     kinds: kinds.length ? kinds : null,
-    sinceHours: int('sinceHours'),
+    sinceHours: sinceHours === null ? null : Math.min(sinceHours, 24 * 365 * 10),
     q: searchTerm(searchParams),
     limit: Math.min(int('limit') ?? 50, 200),
   };
@@ -461,21 +489,42 @@ export const chatInputSchema = z.object({
         text: z.string().trim().min(1).max(4000),
       }),
     )
-    .min(1, '보낼 메시지가 없습니다')
-    .max(24, '대화가 너무 깁니다')
+    .min(1, '보낼 메시지를 써 주세요')
+    .max(24, '대화가 너무 길어졌어요. 새로고침한 뒤 다시 물어봐 주세요')
     // 대화는 사용자 말로 끝나야 합니다. 조수 말로 끝나면 모델이 답할 차례가
     // 아니라서 빈 응답이 돌아옵니다.
     .refine((t) => t[t.length - 1]?.role === 'user', {
-      message: '마지막 메시지는 사용자 차례여야 합니다',
+      message: '마지막 메시지는 사용자 차례여야 해요',
     }),
+  /**
+   * 사용자의 기준점 — 파인더가 떠 있을 때만 옵니다 (내 위치 또는 지도 기준점).
+   * 오락실 도구가 거리를 재는 데만 쓰고, 저장하지도 모델에 보내지도 않습니다 (lib/chat-tools.ts).
+   */
+  near: z
+    .object({
+      lat: z.number().min(-90).max(90),
+      lng: z.number().min(-180).max(180),
+    })
+    .nullish(),
 });
 
 /** zod 이슈를 "필드: 메시지" 문자열 배열로 평탄화 */
 export function formatIssues(error: z.ZodError): string[] {
-  return error.issues.map((i) => {
-    const path = i.path.join('.');
-    return path ? `${path}: ${i.message}` : i.message;
-  });
+  // 필드 이름(`body:` · `waitCount:`)을 앞에 붙이지 않습니다. 이 배열은 화면에 그대로
+  // 뜨는데(PostForm · ArcadeForm · ChartComments 가 `data.details` 를 먼저 봅니다), 문구가
+  // 이미 "제목을 …" 처럼 칸 이름을 담고 있어 내부 이름은 읽는 사람에게 소음입니다
+  // (docs/DESIGN-GUIDE.md §2-1). 어느 칸인지가 필요한 곳은 issueFields 를 씁니다.
+  return error.issues.map((i) => i.message);
+}
+
+/** 문제가 난 칸의 이름(최상위 키). formatIssues 와 같은 순서 — 가입 단계 되돌리기 등에 씁니다 */
+export function issueFields(error: z.ZodError): string[] {
+  return error.issues.map((i) => String(i.path[0] ?? ''));
+}
+
+/** 반경(km)을 MAX_QUERY_RADIUS_KM 이하로 */
+function clampRadius(km: number | null): number | null {
+  return km === null ? null : Math.min(km, MAX_QUERY_RADIUS_KM);
 }
 
 /** 쿼리스트링 → listArcades 파라미터 */
@@ -490,13 +539,129 @@ export function parseListQuery(searchParams: URLSearchParams) {
   const machineIds = (searchParams.get('machines') ?? '')
     .split(',')
     .map((s) => Number(s.trim()))
-    .filter((n) => Number.isInteger(n) && n > 0);
+    .filter(isDbId);
 
   return {
     q: searchParams.get('q'),
     machineIds: machineIds.length ? machineIds : null,
     lat: num('lat'),
     lng: num('lng'),
-    radiusKm: num('radius'),
+    // 5km 넘는 반경은 받지 않습니다 — 넘겨 오면 상한(반경 + 여유)으로 줄입니다 (lib/geo.ts).
+    // 0 이하는 기존처럼 그대로 넘겨 SQL 이 무시하게 둡니다.
+    radiusKm: clampRadius(num('radius')),
   };
 }
+
+// ─── 운영 알림 (Grafana 웹훅 · 관리자 푸시 구독) ──────────────────
+/**
+ * Grafana 알림 웹훅 본문 중 우리가 쓰는 것만. 나머지 칸(receiver · groupKey · message 등)은 버립니다.
+ *
+ * 여기서 길이를 막는 이유는 토큰이 있어도 본문을 그대로 믿지 않기 위해서입니다 — 이 값들이
+ * 표에 저장되고 Gemini 요청에 실립니다(lib/ops-alert-input.ts 가 한 번 더 줄입니다).
+ * 라벨 · 설명은 키 수가 아니라 값의 길이만 여기서 봅니다. 수는 정규화할 때 자릅니다.
+ */
+const grafanaAlertSchema = z.object({
+  status: z.enum(['firing', 'resolved']),
+  labels: z.record(z.string().max(200), z.string().max(2000)).default({}),
+  annotations: z.record(z.string().max(200), z.string().max(4000)).default({}),
+  startsAt: z.string().min(1).max(64),
+  endsAt: z.string().max(64).optional(),
+  generatorURL: z.string().max(2000).optional(),
+  fingerprint: z.string().trim().min(1).max(200),
+  // 규칙이 평가한 값 — 데이터 소스 관리 규칙이나 시험 알림에는 없습니다
+  values: z.record(z.string().max(100), z.number().nullable()).nullable().optional(),
+});
+
+export const grafanaWebhookSchema = z.object({
+  alerts: z.array(grafanaAlertSchema).min(1, '알림이 없습니다').max(100, '알림이 너무 많습니다'),
+});
+export type GrafanaWebhook = z.output<typeof grafanaWebhookSchema>;
+export type GrafanaAlert = GrafanaWebhook['alerts'][number];
+
+/**
+ * 브라우저가 준 푸시 구독(`PushSubscription.toJSON()`). 주소는 알려진 브라우저 푸시 서버만 —
+ * 다른 주소를 받으면 우리 서버가 그 주소로 요청을 보내는 통로가 됩니다 (isKnownPushEndpoint).
+ */
+export const pushSubscriptionSchema = z.object({
+  endpoint: z
+    .string()
+    .trim()
+    .max(1000)
+    .refine(isKnownPushEndpoint, { message: '브라우저 푸시 서버의 주소가 아닙니다' }),
+  keys: z.object({
+    p256dh: z.string().trim().min(1).max(200),
+    auth: z.string().trim().min(1).max(100),
+  }),
+});
+export type PushSubscriptionInput = z.output<typeof pushSubscriptionSchema>;
+
+// ─── 신고 · 차단 · 관리 (db/migrate-083) ─────────────────────
+const reportTarget = z.enum(REPORT_TARGETS);
+const positiveInt = z.number().int().positive().max(2_147_483_647);
+
+/** POST /api/content-reports — 글 · 댓글 · 리뷰 · 채보 평가 신고 */
+export const contentReportInputSchema = z.object({
+  targetType: reportTarget,
+  targetId: positiveInt,
+  reason: z.enum(REPORT_REASONS),
+  detail: z.string().trim().max(REPORT_DETAIL_MAX, `설명은 ${REPORT_DETAIL_MAX}자까지 쓸 수 있어요`).nullish(),
+});
+
+/** 신고 대상 종류 — 경로 /api/admin/reports/:targetType/:targetId 의 앞 칸 */
+export const reportTargetSchema = reportTarget;
+
+/** PATCH /api/ops/alerts — 지금 바꿀 수 있는 것은 '모두 읽음' 하나 (2026-11-30 에 PUT /api/ops/alerts/read 에서 옮김) */
+export const opsAlertsPatchSchema = z.object({ read: z.literal(true, { message: '바꿀 것을 {"read": true} 로 알려 주세요' }) });
+
+/** PATCH /api/admin/reports/:targetType/:targetId — 한 대상에 모인 신고 처리 (2026-11-29 에 PUT {targetType, targetId, action} 에서 옮김) */
+export const reportResolveSchema = z.object({
+  action: z.enum(['delete', 'dismiss']),
+});
+
+/** PUT /api/admin/players/:id/suspension — days 가 null 이면 무기한 */
+export const suspendInputSchema = z.object({
+  days: z.number().int().min(1).max(3650).nullable(),
+  reason: z.string().trim().max(200, '사유는 200자까지 쓸 수 있어요').nullish(),
+});
+
+/** PATCH /api/admin/guesses/:arcadeId/:machineId — AI 추정 처리 (2026-11-29 에 PUT {arcadeId, machineId} 에서 옮김). 버리기는 DELETE */
+export const guessResolveSchema = z.object({ action: z.literal('approve') });
+
+// ─── 오락실 정보 고침 제보 (migrate-087) ─────────────────────
+// arcadeId 는 경로(/api/arcades/:id/info-reports)에서 오므로 본문에 받지 않습니다.
+export const arcadeInfoReportInputSchema = z
+  .object({
+    kind: z.enum(ARCADE_INFO_KINDS, { message: '무엇이 다른지 골라 주세요' }),
+    hoursText: boundedOptionalText(INFO_HOURS_MAX, '영업시간은'),
+    detail: boundedOptionalText(INFO_DETAIL_MAX, '설명은'),
+  })
+  // 종류에 맞지 않는 칸은 버리고, 꼭 필요한 칸이 비면 할 일을 알려 줍니다 (DB CHECK 에 닿기 전에)
+  .superRefine((v, ctx) => {
+    const need = infoFieldsOf(v.kind);
+    if (need.hours && v.hoursText === null) {
+      ctx.addIssue({ code: 'custom', path: ['hoursText'], message: '영업시간을 적어 주세요. 예: 매일 12:00~24:00' });
+    }
+    if (need.detail === 'required' && v.detail === null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['detail'],
+        message: v.kind === 'moved' ? '옮긴 곳을 적어 주세요. 예: 같은 건물 2층' : '무엇이 다른지 적어 주세요',
+      });
+    }
+  })
+  .transform((v) => ({ ...v, hoursText: infoFieldsOf(v.kind).hours ? v.hoursText : null }));
+
+/** 관리자 검수 — 승인할 때 영업시간 문장을 다듬어 넣을 수 있습니다 */
+/** PATCH /api/admin/info-reports/:id (2026-11-29 에 PUT {id, …} 에서 옮김) */
+export const arcadeInfoResolveSchema = z.object({
+  action: z.enum(['apply', 'dismiss']),
+  hoursText: boundedOptionalText(INFO_HOURS_MAX, '영업시간은'),
+});
+
+/** POST /api/usage/views — 화면에 머문 시간 (이용 통계 · migrate-089). 주소는 목록에 있는 것만 셉니다 (lib/usage-stats.ts) */
+export const usageViewSchema = z.object({
+  page: z.string().min(1).max(200),
+  // 브라우저가 30분 넘게 보내지 않지만, 서버도 한 번 더 자릅니다 (DWELL_MAX_MS)
+  ms: z.number().int().min(0).max(24 * 3_600_000),
+  view: z.boolean(),
+});

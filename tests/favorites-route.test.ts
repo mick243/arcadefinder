@@ -42,7 +42,10 @@ vi.mock('@/lib/favorites', () => ({
   }),
 }));
 
-const { GET, PUT, DELETE } = await import('@/app/api/favorites/route');
+const { GET } = await import('@/app/api/favorites/route');
+const { PUT, DELETE } = await import('@/app/api/favorites/[arcadeId]/route');
+/** 경로의 :arcadeId (2026-11-29 에 본문 · 쿼리에서 경로로 옮김) */
+const at = (arcadeId: string | number) => ({ params: Promise.resolve({ arcadeId: String(arcadeId) }) });
 
 /** 로그인한 사람의 요청 — 쿠키는 실제 서명 토큰을 쓴다 */
 function signedIn(playerId: number, init?: RequestInit): Request {
@@ -77,69 +80,49 @@ describe('GET /api/favorites', () => {
   });
 });
 
-describe('PUT /api/favorites — 담기', () => {
-  const body = (payload: unknown) => ({
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-
+describe('PUT /api/favorites/:arcadeId — 담기', () => {
   it('세션의 playerId 로 담고, 갱신된 목록을 돌려준다', async () => {
-    const res = await PUT(signedIn(42, body({ arcadeId: 9 })));
+    const res = await PUT(signedIn(42, { method: 'PUT' }), at(9));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ arcadeIds: [7, 3] });
     expect(calls[0]).toEqual({ fn: 'add', args: [42, 9] });
   });
 
-  it('본문의 playerId 는 무시한다 — 남의 목록에 담을 수 없다', async () => {
-    await PUT(signedIn(42, body({ arcadeId: 9, playerId: 999 })));
+  it('본문에 무엇이 실려도 무시한다 — 남의 목록에 담을 수 없다', async () => {
+    await PUT(signedIn(42, { method: 'PUT', body: JSON.stringify({ arcadeId: 5, playerId: 999 }) }), at(9));
     expect(calls[0]).toEqual({ fn: 'add', args: [42, 9] });
   });
 
   it('비로그인은 401 · 아무것도 저장하지 않는다', async () => {
-    const res = await PUT(anonymous(body({ arcadeId: 9 })));
+    const res = await PUT(anonymous({ method: 'PUT' }), at(9));
     expect(res.status).toBe(401);
     expect(calls).toEqual([]);
   });
 
-  it('arcadeId 가 없거나 이상하면 400', async () => {
-    for (const bad of [undefined, 0, -3, 'abc', 1.5]) {
-      const res = await PUT(signedIn(42, body({ arcadeId: bad })));
-      expect(res.status, String(bad)).toBe(400);
+  it('경로의 arcadeId 가 이상하면 400', async () => {
+    for (const bad of ['0', '-3', 'abc', '1.5']) {
+      const res = await PUT(signedIn(42, { method: 'PUT' }), at(bad));
+      expect(res.status, bad).toBe(400);
     }
     expect(calls).toEqual([]);
   });
 });
 
-describe('DELETE /api/favorites — 빼기', () => {
-  it('쿼리스트링의 arcadeId 를 세션 주인에게서 뺀다', async () => {
-    const token = createSessionToken(42, 0);
-    const res = await DELETE(
-      new Request('http://localhost/api/favorites?arcadeId=9', {
-        method: 'DELETE',
-        headers: { cookie: `${SESSION_COOKIE}=${token}` },
-      }),
-    );
+describe('DELETE /api/favorites/:arcadeId — 빼기', () => {
+  it('경로의 arcadeId 를 세션 주인에게서 뺀다', async () => {
+    const res = await DELETE(signedIn(42, { method: 'DELETE' }), at(9));
     expect(res.status).toBe(200);
     expect(calls[0]).toEqual({ fn: 'remove', args: [42, 9] });
   });
 
   it('비로그인은 401', async () => {
-    const res = await DELETE(
-      new Request('http://localhost/api/favorites?arcadeId=9', { method: 'DELETE' }),
-    );
+    const res = await DELETE(anonymous({ method: 'DELETE' }), at(9));
     expect(res.status).toBe(401);
     expect(calls).toEqual([]);
   });
 
-  it('arcadeId 가 없으면 400', async () => {
-    const token = createSessionToken(42, 0);
-    const res = await DELETE(
-      new Request('http://localhost/api/favorites', {
-        method: 'DELETE',
-        headers: { cookie: `${SESSION_COOKIE}=${token}` },
-      }),
-    );
+  it('arcadeId 가 이상하면 400', async () => {
+    const res = await DELETE(signedIn(42, { method: 'DELETE' }), at('abc'));
     expect(res.status).toBe(400);
     expect(calls).toEqual([]);
   });

@@ -3,6 +3,9 @@ import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import path from 'node:path';
+import { logger } from './log';
+
+const log = logger('uploads');
 
 /**
  * 게시글 첨부 파일 저장소 — 사진과 동영상.
@@ -102,7 +105,7 @@ export function isVideoMime(mime: string): boolean {
 
 export class UnsupportedUploadError extends Error {
   constructor() {
-    super('사진(JPEG · PNG · GIF · WebP) 또는 동영상(MP4 · MOV) 만 올릴 수 있습니다');
+    super('사진(JPEG · PNG · GIF · WebP)이나 동영상(MP4 · MOV)만 올릴 수 있어요');
   }
 }
 
@@ -112,8 +115,8 @@ export class UploadTooLargeError extends Error {
   constructor(kind?: FileKind) {
     super(
       kind
-        ? `${isVideoMime(kind.mime) ? '동영상' : '사진'}은 ${mb(kind.maxBytes)}MB 까지 올릴 수 있습니다`
-        : `첨부는 ${mb(MAX_UPLOAD_BYTES)}MB 까지 올릴 수 있습니다`,
+        ? `${isVideoMime(kind.mime) ? '동영상' : '사진'}은 ${mb(kind.maxBytes)}MB까지 올릴 수 있어요`
+        : `첨부는 ${mb(MAX_UPLOAD_BYTES)}MB까지 올릴 수 있어요`,
     );
   }
 }
@@ -161,6 +164,36 @@ function resolveKey(storageKey: string): string {
   return abs;
 }
 
+/**
+ * 첨부를 받을 수 있는 상태인가 — `/api/health` 가 부릅니다 (QA-LAUNCH-READINESS H7).
+ *
+ * - `writable`: 저장 폴더를 만들 수 있고 쓰기 권한이 있다. 읽기 전용으로 붙은 디스크(EROFS)나
+ *   소유자가 바뀐 폴더(배포 때 root 로 풀린 묶음)를 여기서 잡습니다. 파일을 실제로 쓰지는
+ *   않습니다 — 헬스체크는 자주 불리고, 쓰는 것까지 시험하면 디스크에 흔적이 남습니다.
+ * - `freeBytes`: 그 폴더가 있는 디스크의 남은 자리(일반 사용자 몫). 알 수 없으면 null.
+ *
+ * 던지지 않습니다. 무엇이 왜 실패했는지는 서버 로그에만 남깁니다(경로가 섞여 있어 공개 응답에는 싣지 않음).
+ */
+export async function probeStorage(): Promise<{ writable: boolean; freeBytes: number | null }> {
+  let writable = false;
+  try {
+    await fs.mkdir(ROOT, { recursive: true });
+    await fs.access(ROOT, fs.constants.W_OK);
+    writable = true;
+  } catch (err) {
+    log.error('저장 폴더에 쓸 수 없습니다', { err });
+  }
+
+  let freeBytes: number | null = null;
+  try {
+    const s = await fs.statfs(writable ? ROOT : process.cwd());
+    freeBytes = Number(s.bavail) * Number(s.bsize);
+  } catch (err) {
+    log.error('디스크 여유를 읽지 못했습니다', { err });
+  }
+  return { writable, freeBytes };
+}
+
 /** 파일이 없으면 null (DB 행은 있는데 파일이 사라진 경우) */
 export async function read(storageKey: string): Promise<Buffer | null> {
   try {
@@ -196,4 +229,35 @@ export function readRange(
 ): ReadableStream<Uint8Array> {
   const nodeStream = createReadStream(resolveKey(storageKey), range);
   return Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+}
+
+/**
+ * 파일 하나를 지웁니다. 없으면 조용히 넘어갑니다.
+ *
+ * ⚠ 파일 이름이 **내용 해시**라 같은 그림을 두 사람이 올리면 행 둘이 파일 하나를 같이 씁니다
+ *   (save 의 "이미 있으면 다시 쓰지 않는다"). 그래서 이 함수를 부르기 전에 그 키를 가리키는
+ *   행이 더 없는지 확인해야 합니다 — lib/upload-housekeeping.ts 가 그렇게 부릅니다.
+ */
+export async function remove(storageKey: string): Promise<void> {
+  try {
+    await fs.unlink(resolveKey(storageKey));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+/** 저장소에 있는 파일과 마지막 수정 시각 — 고아 파일 쓸기(scripts/purge-uploads.ts)가 씁니다 */
+export async function listStored(): Promise<{ storageKey: string; mtimeMs: number }[]> {
+  let names: string[];
+  try {
+    names = await fs.readdir(ROOT);
+  } catch {
+    return [];
+  }
+  const out: { storageKey: string; mtimeMs: number }[] = [];
+  for (const name of names) {
+    const stat = await fs.stat(path.join(ROOT, name)).catch(() => null);
+    if (stat?.isFile()) out.push({ storageKey: name, mtimeMs: stat.mtimeMs });
+  }
+  return out;
 }

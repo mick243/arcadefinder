@@ -45,7 +45,7 @@ vi.mock('@/lib/emoticons', async (importOriginal) => {
   };
 });
 
-const { GET } = await import('@/app/api/emoticons/admin/route');
+const { GET } = await import('@/app/api/admin/emoticons/route');
 const { DELETE, PATCH } = await import('@/app/api/emoticons/[id]/route');
 
 function as(admin: boolean, url: string, init?: RequestInit): Request {
@@ -68,34 +68,34 @@ beforeEach(() => {
   isAdmin = false;
 });
 
-describe('GET /api/emoticons/admin', () => {
+describe('GET /api/admin/emoticons', () => {
   it('비로그인은 401, DB 목록을 묻지 않는다', async () => {
-    const res = await GET(new Request('http://localhost/api/emoticons/admin'));
+    const res = await GET(new Request('http://localhost/api/admin/emoticons'));
     expect(res.status).toBe(401);
     expect(calls).toEqual([]);
   });
 
   it('일반 사용자는 403', async () => {
-    const res = await GET(as(false, 'http://localhost/api/emoticons/admin'));
+    const res = await GET(as(false, 'http://localhost/api/admin/emoticons'));
     expect(res.status).toBe(403);
     expect(calls).toEqual([]);
   });
 
   it('관리자 — 쿼리를 다듬어 넘기고 다듬은 값을 돌려준다', async () => {
     const res = await GET(
-      as(true, 'http://localhost/api/emoticons/admin?status=deleted&page=3&pageSize=999&q=%20박수%20'),
+      as(true, 'http://localhost/api/admin/emoticons?status=deleted&offset=48&limit=999&q=%20박수%20'),
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ rows: [], total: 0, page: 3, pageSize: 100 });
+    expect(await res.json()).toEqual({ rows: [], total: 0, hasMore: false, limit: 100, offset: 48 });
     expect(calls).toEqual([
-      { fn: 'list', args: [{ status: 'deleted', page: 3, pageSize: 100, q: '박수' }] },
+      { fn: 'list', args: [{ status: 'deleted', offset: 48, limit: 100, q: '박수' }] },
     ]);
   });
 
   it('잘못된 값은 400 이 아니라 기본값 — 목록 화면은 늘 떠야 한다', async () => {
-    const res = await GET(as(true, 'http://localhost/api/emoticons/admin?status=nope&page=-1'));
+    const res = await GET(as(true, 'http://localhost/api/admin/emoticons?status=nope&offset=-1&limit=abc'));
     expect(res.status).toBe(200);
-    expect(calls[0].args[0]).toEqual({ status: 'live', page: 1, pageSize: 24, q: '' });
+    expect(calls[0].args[0]).toEqual({ status: 'live', offset: 0, limit: 24, q: '' });
   });
 });
 

@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
 import { json } from '@/lib/http';
 import { requirePlayer, sessionPlayerId } from '@/lib/auth';
-import { badJson, handle, invalid } from '@/lib/api-errors';
+import { fail, handle, parseBody } from '@/lib/api-errors';
 import { createPost, getPost, listPosts } from '@/lib/board';
 import { isForeignKeyViolation } from '@/lib/pg-errors';
 import { parsePostQuery, postInputSchema } from '@/lib/validation';
+import { checkWriteLimit } from '@/lib/write-limits';
 import { noticeGuard } from './notice-guard';
 
 export const runtime = 'nodejs';
@@ -26,11 +27,10 @@ export const dynamic = 'force-dynamic';
  */
 async function onGet(request: Request) {
   const { searchParams } = new URL(request.url);
-  const result = await listPosts({
-    ...parsePostQuery(searchParams),
-    playerId: await sessionPlayerId(request),
-  });
-  return json(request, result);
+  const query = parsePostQuery(searchParams);
+  const result = await listPosts({ ...query, playerId: await sessionPlayerId(request) });
+  // 다듬은 limit · offset 을 함께 돌려준다 — 모든 쪽 나눈 목록의 같은 응답 모양 (lib/paging.ts)
+  return json(request, { ...result, limit: query.limit, offset: query.offset });
 }
 
 /** POST /api/posts — 글 작성 (로그인 필요) */
@@ -38,34 +38,26 @@ async function onPost(request: Request) {
   const guard = await requirePlayer(request);
   if (!guard.ok) return guard.response;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return badJson();
-  }
-
-  const parsed = postInputSchema.safeParse(body);
-  if (!parsed.success) {
-    return invalid(parsed.error);
-  }
+  const body = await parseBody(request, postInputSchema);
+  if (!body.ok) return body.response;
 
   // 공지 말머리는 관리자만 (세션 쿠키로 판정 — ./notice-guard.ts)
-  const denied = await noticeGuard(request, parsed.data);
+  const denied = await noticeGuard(request, body.value);
   if (denied) return denied;
 
+  // 한 사람이 한 시간에 쓸 수 있는 글 수 (lib/write-limits.ts) — 입력 검사 · 권한 확인 뒤에 셉니다.
+  const limited = await checkWriteLimit('post', guard.playerId);
+  if (limited) return limited;
+
   try {
-    const id = await createPost({ ...parsed.data, playerId: guard.playerId });
+    const id = await createPost({ ...body.value, playerId: guard.playerId });
     const post = await getPost(id, guard.playerId);
     return NextResponse.json({ post }, { status: 201 });
   } catch (err) {
     // 없는 말머리(board_categories FK) 나 없는 기종/플레이어. 값 검증은 DB 가
     // 하고 있으므로, 위반을 500 이 아니라 400 으로 바꿔 준다.
     if (isForeignKeyViolation(err)) {
-      return NextResponse.json(
-        { error: '말머리 또는 게임을 다시 확인해 주세요' },
-        { status: 400 },
-      );
+      return fail(400, '말머리나 게임을 다시 골라 주세요');
     }
     throw err;
   }

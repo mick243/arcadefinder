@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import { logger } from './log';
+
+const log = logger('http');
 
 /**
  * API 응답 압축.
@@ -145,7 +148,7 @@ export async function json(
         : await gzip(raw, { level: GZIP_LEVEL });
   } catch (err) {
     // 압축 실패가 응답 실패가 되면 안 됩니다 — 원본으로 내려보냅니다.
-    console.error('[http] 응답 압축 실패 —', (err as Error).message);
+    log.error('응답 압축 실패', { err });
     headers.set('Content-Length', String(raw.byteLength));
     return new NextResponse(asBody(raw), { ...init, headers });
   }

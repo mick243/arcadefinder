@@ -16,10 +16,17 @@ const report = (over: Record<string, unknown>) =>
   reportInputSchema.safeParse({ machineId: 1, kind: 'queue', waitCount: 3, ...over });
 
 describe('reportInputSchema — 종류마다 필수 칸이 다르다', () => {
+  it('대기 인원은 화면이 보낼 수 있는 값("12명+" = 13)까지만 받는다 — 장난 값 99 가 그대로 뜨지 않게', () => {
+    expect(report({ waitCount: 0 }).success).toBe(true);
+    expect(report({ waitCount: 13 }).success).toBe(true);
+    expect(report({ waitCount: 14 }).success).toBe(false);
+    expect(report({ waitCount: 99 }).success).toBe(false);
+  });
+
   it('대기 제보는 인원이 있어야 한다', () => {
     const r = report({ kind: 'queue', waitCount: null });
     expect(r.success).toBe(false);
-    if (!r.success) expect(formatIssues(r.error)).toContain('waitCount: 대기 인원을 입력해 주세요');
+    if (!r.success) expect(formatIssues(r.error)).toContain('대기 인원을 골라 주세요');
   });
 
   it('컨디션 제보는 값과 기체가 둘 다 있어야 한다', () => {
@@ -29,7 +36,7 @@ describe('reportInputSchema — 종류마다 필수 칸이 다르다', () => {
     const noCabinet = report({ kind: 'condition', waitCount: null, condition: 4 });
     expect(noCabinet.success).toBe(false);
     if (!noCabinet.success) {
-      expect(formatIssues(noCabinet.error)).toContain('cabinetId: 어느 기체인지 골라 주세요');
+      expect(formatIssues(noCabinet.error)).toContain('어느 기계인지 골라 주세요');
     }
   });
 
@@ -139,7 +146,7 @@ describe('postInputSchema — 게임은 공지에서만 생략할 수 있다', (
   it('일반 글은 게임이 없으면 막는다', () => {
     const r = post({ machineId: null });
     expect(r.success).toBe(false);
-    if (!r.success) expect(formatIssues(r.error).join()).toContain('게임을 선택해 주세요');
+    if (!r.success) expect(formatIssues(r.error).join()).toContain('게임을 골라 주세요');
   });
 
   it('아예 보내지 않아도 같은 판단이다 (기본값 null)', () => {
@@ -222,12 +229,27 @@ describe('쿼리스트링 파서 — 사용자가 주는 값이라 전부 방어
         expect(got).not.toBeNull();
         expect(got!.length).toBeLessThanOrEqual(60);
       });
+
+      it(`${name}: 제어 문자(NUL 등)는 공백이 된다 — PostgreSQL 텍스트에 NUL 은 못 들어간다`, () => {
+        expect(parse(q('q=%00')).q).toBeNull();
+        expect(parse(q('q=%EB%B0%9C%00%ED%8C%90')).q).toBe('발 판');
+      });
+
+      it(`${name}: DB integer 상한을 넘는 id 는 버린다`, () => {
+        expect(parse(q('machineId=2147483648')).machineId).toBeNull();
+      });
     }
+  });
+
+  it('parseReportQuery: 시간 창은 10년에서 자른다 — 더 멀면 DB timestamp 범위를 벗어난다', () => {
+    expect(parseReportQuery(q('sinceHours=24')).sinceHours).toBe(24);
+    expect(parseReportQuery(q('sinceHours=2147483647')).sinceHours).toBe(24 * 365 * 10);
   });
 
   it('parseListQuery: machines 는 양의 정수만 남긴다', () => {
     expect(parseListQuery(q('machines=1,abc,-2,3')).machineIds).toEqual([1, 3]);
     expect(parseListQuery(q('machines=')).machineIds).toBeNull();
+    expect(parseListQuery(q('machines=1,2147483648')).machineIds).toEqual([1]);
   });
 
   it('parseListQuery: 좌표는 음수를 허용한다 (서경·남위)', () => {
@@ -276,7 +298,7 @@ describe('signupInputSchema — 값을 처음 정하는 자리라 깐깐하게 �
   it('비밀번호 확인은 서버에서도 본다 — 브라우저를 거치지 않는 요청이 있다', () => {
     const r = signup({ passwordConfirm: '다른값입니다' });
     expect(r.success).toBe(false);
-    if (!r.success) expect(formatIssues(r.error)).toContain('passwordConfirm: 비밀번호가 서로 다릅니다');
+    if (!r.success) expect(formatIssues(r.error)).toContain('두 비밀번호가 달라요. 다시 확인해 주세요');
   });
 
   it('짧은 비밀번호는 막는다', () => {
@@ -294,7 +316,7 @@ describe('signupInputSchema — 값을 처음 정하는 자리라 깐깐하게 �
       // 칸이 통째로 빠진 경우까지 우리 문장으로 답해야 한다 — zod 기본 메시지는
       // 영문이라 그대로 화면에 나가면 읽을 수 없다.
       if (!r.success) {
-        expect(formatIssues(r.error), String(bad)).toContain('email: 이메일을 입력해 주세요');
+        expect(formatIssues(r.error), String(bad)).toContain('이메일을 입력해 주세요');
       }
     }
   });
@@ -329,7 +351,7 @@ describe('nicknameInputSchema — 소셜로 들어온 사람이 이름을 처음
   it('부르는 말만 다르다 — 안내 문구는 아이디가 아니라 닉네임이라고 한다', () => {
     const r = claim('ㄱ');
     expect(r.success).toBe(false);
-    if (!r.success) expect(formatIssues(r.error)).toContain('nickname: 닉네임은 2자 이상이어야 합니다');
+    if (!r.success) expect(formatIssues(r.error)).toContain('닉네임은 2자 이상으로 써 주세요');
   });
 
   it('앞뒤 공백은 잘라내고 받는다 — 겉보기 같은 이름이 둘 생기지 않도록', () => {
@@ -412,5 +434,15 @@ describe('commentInputSchema — 성향 태그는 고정 목록만 받는다', (
   it('5개 이상은 막는다', () => {
     expect(comment(['폭타', '떨기', '틀기', '연타']).success).toBe(true);
     expect(comment(['폭타', '떨기', '틀기', '연타', '체력']).success).toBe(false);
+  });
+});
+
+describe('parseListQuery — 반경 상한', () => {
+  const q = (s: string) => new URLSearchParams(s);
+  it('5km + 여유(0.5)를 넘는 반경은 5.5 로 줄인다', () => {
+    expect(parseListQuery(q('lat=37.5&lng=127&radius=10')).radiusKm).toBe(5.5);
+    expect(parseListQuery(q('lat=37.5&lng=127&radius=5.5')).radiusKm).toBe(5.5);
+    expect(parseListQuery(q('lat=37.5&lng=127&radius=3.5')).radiusKm).toBe(3.5);
+    expect(parseListQuery(q('lat=37.5&lng=127')).radiusKm).toBeNull();
   });
 });

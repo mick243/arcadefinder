@@ -342,7 +342,7 @@ describe('readCredentials — 섞이기 쉬운 세 가지 키를 구분한다', 
 
   it('지도를 그리는 NCP Maps 키는 검색에 쓰이지 않는다', () => {
     expect(
-      readCredentials({ NEXT_PUBLIC_NAVER_MAP_KEY_ID: 'k8g6rl7d7f' }),
+      readCredentials({ NEXT_PUBLIC_NAVER_MAP_KEY_ID: 'map-key-id' }),
     ).toBeNull();
   });
 

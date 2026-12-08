@@ -16,10 +16,26 @@
  *   (필드가 없으면 던집니다). 조용히 빈 결과를 넣으면 곡이 사라진 것처럼 보입니다.
  */
 
+import {
+  IIDX_DIFFICULTIES,
+  IIDX_MODES,
+  modesOfArcadeSongs,
+  parseArcadeSongs,
+  parseBemaniwikiIidx,
+  parseLevelNotation,
+  type ArcadeSongsMode,
+  type ArcadeSongsOptions,
+} from './chart-source-parsers.ts';
+
 /** 어댑터가 내놓는 채보 한 줄 — DB 모양이 아니라 '출처가 말한 것' 그대로다 */
 export interface SourceChart {
   /** machine_modes.code 로 그대로 들어간다 */
   mode: string;
+  /**
+   * machine_difficulties.code — 모드(플레이 방식) 안에서 갈리는 난이도 (IIDX 의 SP 안의 ANOTHER).
+   * 없으면 모드가 곧 난이도인 게임입니다 (maimai · 태고 …). 2026-11-26
+   */
+  difficulty?: string | null;
   /** 게임이 부르는 이름 (`'13+'`) */
   levelLabel: string;
   /** 줄 세우는 값 (`13.5`) */
@@ -44,36 +60,13 @@ export interface ChartSource {
   /** 사람이 읽는 출처 설명. 실행 로그와 문서에 그대로 쓴다 */
   origin: string;
   modes: SourceMode[];
+  /** machine_difficulties 에 넣을 값 — 채보가 difficulty 를 쓰는 게임만 */
+  difficulties?: SourceMode[];
   fetch(): Promise<SourceSong[]>;
 }
 
-/**
- * 난이도 표기 → (정렬값, 이름).
- *
- * 세 가지 표기를 받습니다.
- *   '12'    → 12    · '12'      정수 (태고·IIDX·DDR·사볼·팝픈…)
- *   '13+'   → 13.5  · '13+'     플러스 (maimai·츄니즘·노스탤지어)
- *   '10.9'  → 10.9  · '10.9'    소수 (jubeat·기타도라)
- *
- * `13+` 를 13.5 로 두는 것은 그 게임이 13.5 라고 말해서가 아니라 **13 과 14 사이에
- * 세우기 위한 정렬 키**입니다. 화면에 보이는 것은 언제나 label 쪽입니다
- * (db/migrate-058-chart-level-notation.sql).
- *
- * 빈 값·'-' 는 그 난이도가 없는 곡입니다 (Re:MASTER 가 없는 곡처럼). null 을
- * 돌려주고 호출부가 건너뜁니다 — 0 으로 넣으면 없는 채보가 1레벨로 생깁니다.
- */
-export function parseLevelNotation(raw: unknown): { level: number; label: string } | null {
-  if (typeof raw !== 'string') return null;
-  const label = raw.trim();
-  if (label === '' || label === '-') return null;
-
-  const plus = label.endsWith('+');
-  const body = plus ? label.slice(0, -1) : label;
-  const n = Number(body);
-  if (!Number.isFinite(n) || n < 1) return null;
-
-  return { level: plus ? n + 0.5 : n, label };
-}
+// 난이도 표기 해석은 lib/chart-source-parsers.ts 에 있습니다 (출처별 파서와 함께 · 순환 import 를 피하려고).
+export { parseLevelNotation };
 
 // ─── 세가 (maimai DX · CHUNITHM) ─────────────────────────────
 /*
@@ -149,11 +142,178 @@ const CHUNITHM_COLUMNS: readonly SegaColumn[] = [
 const modesOf = (columns: readonly SegaColumn[]): SourceMode[] =>
   columns.map(([, code, label]) => ({ code, label }));
 
+// ─── arcade-songs (팬이 공식 사이트에서 모은 JSON · 2026-11-26) ──────────────
+/*
+  KONAMI · 반다이남코 게임은 공식 곡 목록이 HTML 뿐이거나(유비트 · 기타도라 · 팝픈 · 태고 · DDR)
+  아예 찾을 수 없어서(노스탤지어 · 댄스러쉬), arcade-songs.zetaraku.dev 가 공식 사이트에서 모아
+  내놓는 게임별 data.json 을 읽습니다. 그 사이트 화면이 이 파일을 그대로 그립니다.
+
+  ⚠ 사운드 볼텍스는 여기서 가져오지 않습니다. 앱의 사볼 채보(17 · 18)에는 서열 투표가 붙어
+    있는데, ∇ 에서 일부 레벨이 소수(18.2)로 바뀌어 같은 채보가 다른 층 이름으로 한 줄 더
+    생깁니다 — 채보 열쇠가 (곡, 모드, 층 이름) 이기 때문입니다 (scripts/import-charts.ts).
+*/
+const ARCADE_SONGS_BASE = 'https://dp4p6x0xfi5o9.cloudfront.net';
+
+async function fetchArcadeSongs(
+  game: string,
+  modes: readonly ArcadeSongsMode[],
+  options?: ArcadeSongsOptions,
+): Promise<SourceSong[]> {
+  const url = `${ARCADE_SONGS_BASE}/${game}/data.json`;
+  const res = await fetch(url, { headers: { 'User-Agent': 'arcade-finder/chart-import' } });
+  if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
+  const data = (await res.json()) as { updateTime?: unknown };
+  const { songs, skippedSheets } = parseArcadeSongs(data, modes, options);
+  const skipped = skippedSheets ? ` · 레벨을 못 읽어 건너뛴 채보 ${skippedSheets}` : '';
+  console.log(`   arcade-songs ${game}: 기준 ${String(data.updateTime ?? '?')}${skipped}`);
+  return songs;
+}
+
+const m = (key: string, code: string, label: string): ArcadeSongsMode => ({ key, code, label });
+
+const JUBEAT_MODES = [
+  m('std/basic', 'BSC', 'BASIC'),
+  m('std/advanced', 'ADV', 'ADVANCED'),
+  m('std/extreme', 'EXT', 'EXTREME'),
+  m('v2/basic', 'V2_BSC', '[2] BASIC'),
+  m('v2/advanced', 'V2_ADV', '[2] ADVANCED'),
+  m('v2/extreme', 'V2_EXT', '[2] EXTREME'),
+];
+
+const TAIKO_MODES = [
+  m('std/easy', 'EASY', 'かんたん'),
+  m('std/normal', 'NORMAL', 'ふつう'),
+  m('std/hard', 'HARD', 'むずかしい'),
+  m('std/oni', 'ONI', 'おに'),
+  m('ura/ura_oni', 'URA', 'おに(裏)'),
+];
+
+/*
+  아래 셋(DDR · 댄스러쉬 · 기타도라)은 IIDX 처럼 모드가 플레이 방식이고 그 안에서 난이도가 갈립니다.
+  서열표는 (모드, 레벨)로 묶입니다 — 'SP 15' 에 DIFFICULT · EXPERT · CHALLENGE 가 함께 실립니다.
+*/
+const md = (key: string, code: string, label: string, difficulty: string): ArcadeSongsMode => ({
+  key,
+  code,
+  label,
+  difficulty,
+});
+
+const DDR_MODES = [
+  md('std/beginner', 'SP', 'SP', 'BEG'),
+  md('std/basic', 'SP', 'SP', 'BAS'),
+  md('std/difficult', 'SP', 'SP', 'DIF'),
+  md('std/expert', 'SP', 'SP', 'EXP'),
+  md('std/challenge', 'SP', 'SP', 'CHA'),
+  md('dbl/basic', 'DP', 'DP', 'BAS'),
+  md('dbl/difficult', 'DP', 'DP', 'DIF'),
+  md('dbl/expert', 'DP', 'DP', 'EXP'),
+  md('dbl/challenge', 'DP', 'DP', 'CHA'),
+];
+const DDR_DIFFICULTIES: SourceMode[] = [
+  { code: 'BEG', label: 'BEGINNER' },
+  { code: 'BAS', label: 'BASIC' },
+  { code: 'DIF', label: 'DIFFICULT' },
+  { code: 'EXP', label: 'EXPERT' },
+  { code: 'CHA', label: 'CHALLENGE' },
+];
+
+const DRS_MODES = [
+  md('std/easy', 'SOLO', '1인', 'EASY'),
+  md('std/normal', 'SOLO', '1인', 'NORMAL'),
+  md('dual/easy', 'DUAL', '2인', 'EASY'),
+  md('dual/normal', 'DUAL', '2인', 'NORMAL'),
+];
+const DRS_DIFFICULTIES: SourceMode[] = [
+  { code: 'EASY', label: 'EASY' },
+  { code: 'NORMAL', label: 'NORMAL' },
+];
+
+const GITADORA_PARTS = [
+  ['guitar', 'GUITAR'],
+  ['bass', 'BASS'],
+  ['drum', 'DRUM'],
+] as const;
+const GITADORA_MODES = GITADORA_PARTS.flatMap(([part, name]) => [
+  md(`${part}/basic`, name, name, 'BSC'),
+  md(`${part}/advanced`, name, name, 'ADV'),
+  md(`${part}/extreme`, name, name, 'EXT'),
+  md(`${part}/master`, name, name, 'MAS'),
+]);
+const GITADORA_DIFFICULTIES: SourceMode[] = [
+  { code: 'BSC', label: 'BASIC' },
+  { code: 'ADV', label: 'ADVANCED' },
+  { code: 'EXT', label: 'EXTREME' },
+  { code: 'MAS', label: 'MASTER' },
+];
+
+const POPN_MODES = [
+  m('std/light', 'E', 'EASY'),
+  m('std/normal', 'N', 'NORMAL'),
+  m('std/hyper', 'H', 'HYPER'),
+  m('std/ex', 'EX', 'EX'),
+  m('upper/light', 'UP_E', 'UPPER EASY'),
+  m('upper/normal', 'UP_N', 'UPPER NORMAL'),
+  m('upper/hyper', 'UP_H', 'UPPER HYPER'),
+  m('upper/ex', 'UP_EX', 'UPPER EX'),
+];
+
+const NOSTALGIA_MODES = [
+  m('std/normal', 'NORMAL', 'Normal'),
+  m('std/hard', 'HARD', 'Hard'),
+  m('std/expert', 'EXPERT', 'Expert'),
+  m('std/real', 'REAL', 'Real'),
+];
+
+function arcadeSongsSource(
+  game: string,
+  machineShortName: string,
+  modes: readonly ArcadeSongsMode[],
+  extra: { difficulties?: SourceMode[]; options?: ArcadeSongsOptions } = {},
+): ChartSource {
+  return {
+    machineShortName,
+    origin: `arcade-songs.zetaraku.dev 의 ${game} 곡 목록 (공식 사이트에서 모은 팬 데이터)`,
+    modes: modesOfArcadeSongs(modes),
+    ...(extra.difficulties ? { difficulties: extra.difficulties } : {}),
+    fetch: () => fetchArcadeSongs(game, modes, extra.options),
+  };
+}
+
+// ─── BEMANIWiki · beatmania IIDX (2026-11-26) ─────────────────
+/*
+  IIDX 는 arcade-songs 에 없고, 공식 곡 목록은 로그인한 사람의 DJ DATA 안에만 있습니다.
+  BEMANIWiki 2nd 의 현행 작품 페이지 아래 旧曲リスト · 新曲リスト 두 표를 읽습니다.
+  새 작품이 나오면 IIDX_VERSION_PAGE 만 바꾸면 됩니다. 위키라 두 요청 사이에 쉬고, 한 번
+  실행에 두 페이지만 받습니다.
+*/
+export const IIDX_VERSION_PAGE = 'beatmania IIDX 34 ZINRAI';
+
+function bemaniwikiUrl(page: string): string {
+  return `https://bemaniwiki.com/?${encodeURIComponent(page).replace(/%20/g, '+')}`;
+}
+
+async function fetchBemaniwikiIidx(): Promise<SourceSong[]> {
+  const byTitle = new Map<string, SourceSong>();
+  for (const [i, sub] of ['旧曲リスト', '新曲リスト'].entries()) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 2000));
+    const url = bemaniwikiUrl(`${IIDX_VERSION_PAGE}/${sub}`);
+    const res = await fetch(url, { headers: { 'User-Agent': 'arcade-finder/chart-import' } });
+    if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
+    const { songs, rows } = parseBemaniwikiIidx(await res.text());
+    if (songs.length === 0) throw new Error(`${url} 에서 곡을 한 곡도 못 읽었습니다 (표 형식 변경?)`);
+    console.log(`   BEMANIWiki ${sub}: 곡 줄 ${rows} · 곡 ${songs.length}`);
+    // 같은 곡이 두 표에 다 있으면 앞(旧曲)을 둡니다 — 新曲 표는 해금 조건별로 같은 곡이 또 나옵니다.
+    for (const s of songs) if (!byTitle.has(s.title)) byTitle.set(s.title, s);
+  }
+  return [...byTitle.values()];
+}
+
 /**
  * 붙일 수 있는 출처 목록.
  *
- * 여기 없는 기종(IIDX · EZ2AC · 태고 · DDR …)은 공개 JSON 이 없어 HTML/위키를 읽어야
- * 합니다. 어댑터만 더하면 스크립트는 그대로 씁니다 — 같은 `ChartSource` 모양이면 됩니다.
+ * 여기 없는 기종(EZ2AC · 사볼 등)은 출처가 없거나 따로 넣습니다. 어댑터만 더하면 스크립트는
+ * 그대로 씁니다 — 같은 `ChartSource` 모양이면 됩니다.
  */
 export const SOURCES: Record<string, ChartSource> = {
   maimai: {
@@ -169,4 +329,21 @@ export const SOURCES: Record<string, ChartSource> = {
     fetch: () =>
       fetchSegaJson('https://chunithm.sega.jp/storage/json/music.json', CHUNITHM_COLUMNS),
   },
+  iidx: {
+    machineShortName: 'IIDX',
+    origin: `BEMANIWiki 2nd 「${IIDX_VERSION_PAGE}」 旧曲リスト · 新曲リスト`,
+    modes: [...IIDX_MODES],
+    difficulties: [...IIDX_DIFFICULTIES],
+    fetch: fetchBemaniwikiIidx,
+  },
+  jubeat: arcadeSongsSource('jubeat', '유비트', JUBEAT_MODES),
+  taiko: arcadeSongsSource('taiko', '태고', TAIKO_MODES),
+  ddr: arcadeSongsSource('ddr', 'DDR', DDR_MODES, { difficulties: DDR_DIFFICULTIES }),
+  drs: arcadeSongsSource('drs', '댄스러쉬', DRS_MODES, { difficulties: DRS_DIFFICULTIES }),
+  gitadora: arcadeSongsSource('gitadora', '기타도라', GITADORA_MODES, {
+    difficulties: GITADORA_DIFFICULTIES,
+    options: { floorLevel: true },
+  }),
+  popn: arcadeSongsSource('popn', '팝픈', POPN_MODES),
+  nostalgia: arcadeSongsSource('nostalgia', '노스탤지어', NOSTALGIA_MODES),
 };

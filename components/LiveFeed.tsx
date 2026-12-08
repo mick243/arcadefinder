@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   REPORT_KIND_LABEL,
   timeAgo,
@@ -11,6 +11,8 @@ import {
   type ReportKind,
 } from '@/lib/community-types';
 import type { Machine } from '@/lib/types';
+import { useSearchEnter } from '@/lib/use-search-enter';
+import { savedString, useSessionSnapshot } from '@/lib/use-session-snapshot';
 import { useIsAdmin } from '@/lib/use-session';
 
 /**
@@ -31,9 +33,9 @@ const SEARCH_DEBOUNCE_MS = 300;
 
 const KIND_FILTERS: { key: string; label: string; kinds: ReportKind[] | null }[] = [
   { key: 'all', label: '전체', kinds: null },
-  { key: 'queue', label: '대기', kinds: ['queue'] },
-  { key: 'condition', label: '컨디션', kinds: ['condition'] },
-  { key: 'roster', label: '기종 변동', kinds: ['presence', 'absence'] },
+  { key: 'queue', label: '대기 인원', kinds: ['queue'] },
+  { key: 'condition', label: '기계 상태', kinds: ['condition'] },
+  { key: 'roster', label: '게임 들어옴·빠짐', kinds: ['presence', 'absence'] },
 ];
 
 /**
@@ -50,7 +52,7 @@ const RANGES: { hours: number | null; label: string }[] = [
   { hours: 3, label: '3시간' },
   { hours: 24, label: '24시간' },
   { hours: 24 * 7, label: '1주일' },
-  { hours: 24 * 30, label: '1개월' },
+  { hours: 24 * 30, label: '한 달' },
   { hours: null, label: '전체' },
 ];
 
@@ -91,8 +93,31 @@ export default function LiveFeed() {
    * 뜨고 있는 타이머는 굳이 끄지 않는다. 300ms 뒤에 같은 값으로 한 번 더
    * setDebouncedQ 가 불리지만, 값이 같으면 React 가 리렌더를 건너뛰므로
    * 조회는 한 번이다.
+   *
+   * 값은 입력칸에서 바로 받는다 — 한글 조합 중에 누른 엔터면 확정된 마지막 글자가
+   * 아직 q 에 없을 수 있다 (lib/use-search-enter.ts).
    */
-  const submitSearch = () => setDebouncedQ(q);
+  const submitSearch = (value: string) => {
+    setQ(value);
+    setDebouncedQ(value);
+  };
+  const search = useSearchEnter(submitSearch);
+
+  // 새로고침해도 고른 필터 그대로 — 종류 · 기간 · 기종 · 검색어 (lib/use-session-snapshot.ts)
+  useSessionSnapshot('live:feed', { kindKey, hours, machineId, q: debouncedQ }, (saved) => {
+    if (typeof saved.kindKey === 'string' && KIND_FILTERS.some((f) => f.key === saved.kindKey)) {
+      setKindKey(saved.kindKey);
+    }
+    if (RANGES.some((r) => r.hours === saved.hours)) setHours(saved.hours as number | null);
+    if (saved.machineId === '' || Number.isInteger(saved.machineId)) {
+      setMachineId(saved.machineId as number | '');
+    }
+    const savedQ = savedString(saved.q);
+    if (savedQ) {
+      setQ(savedQ);
+      setDebouncedQ(savedQ);
+    }
+  });
 
   /**
    * 지우기 — 화면의 값과 조회에 쓰인 값을 **함께** 비운다.
@@ -113,7 +138,13 @@ export default function LiveFeed() {
    */
   const term = debouncedQ.trim();
 
+  /**
+   * 조회 순번 — 늦게 도착한 옛 조건의 응답이 최신 목록을 덮어쓰지 않게 한다. 새로고침 뒤
+   * 되살리기(아래 useSessionSnapshot)는 기본값 조회와 되살린 조건의 조회를 거의 동시에 보낸다.
+   */
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     const filter = KIND_FILTERS.find((f) => f.key === kindKey);
     // sinceHours 를 **빼면** 기간 조건이 없는 조회입니다 ('전체').
     const params = new URLSearchParams({ limit: '80' });
@@ -126,8 +157,9 @@ export default function LiveFeed() {
     try {
       const res = await fetch(`/api/reports?${params}`);
       const data = await res.json().catch(() => ({}));
+      if (seq !== loadSeq.current) return;
       if (!res.ok) {
-        setLoadError(data.error ?? `제보를 불러오지 못했습니다 (${res.status})`);
+        setLoadError(data.error ?? '제보를 불러오지 못했어요. 새로고침을 눌러 다시 시도해 주세요');
         return;
       }
       setLoadError(null);
@@ -135,9 +167,9 @@ export default function LiveFeed() {
       setFetchedAt(Date.now());
     } catch {
       // 30초마다 다시 시도하므로 옛 목록은 그대로 두고 문구만 띄운다
-      setLoadError('네트워크에 연결하지 못했습니다');
+      if (seq === loadSeq.current) setLoadError('연결이 잠깐 끊겼어요. 다시 시도해 주세요');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [kindKey, hours, machineId, term]);
 
@@ -150,14 +182,14 @@ export default function LiveFeed() {
    * 30초 자동 갱신과 겹쳐 스크롤이 튀는 것보다 한 줄이 사라지는 게 낫다.
    */
   const removeReport = async (r: MachineReport) => {
-    if (!confirm(`${r.arcadeName} · ${r.machineShortName} 제보를 삭제할까요?`)) return;
+    if (!confirm(`'${r.arcadeName}' ${r.machineShortName} 제보를 지울까요? 되돌릴 수 없어요.`)) return;
     const res = await fetch(`/api/reports/${r.id}`, { method: 'DELETE' });
     if (res.ok || res.status === 404) {
       setReports((prev) => prev.filter((x) => x.id !== r.id));
       return;
     }
     const data = await res.json().catch(() => null);
-    alert(data?.error ?? '삭제에 실패했습니다');
+    alert(data?.error ?? '제보를 지우지 못했어요. 다시 시도해 주세요');
   };
 
   // 대기 인원은 몇 분 만에 뒤집히므로 열어 둔 화면이 조용히 낡지 않게 한다.
@@ -183,14 +215,14 @@ export default function LiveFeed() {
   const untouched = kindKey === 'all' && machineId === '' && !term;
   const emptyMessage = term
     ? hours === null || rangeLabel === null
-      ? `'${term}' 검색 결과가 없습니다.`
-      : `'${term}' 검색 결과가 최근 ${rangeLabel} 안에는 없습니다. 기간을 넓혀 보세요.`
+      ? `'${term}' 에 맞는 제보가 없어요. 다른 검색어로 찾아보세요.`
+      : `'${term}' 에 맞는 제보가 최근 ${rangeLabel} 안에는 없어요. 기간을 넓혀 보세요.`
     : !untouched
-      ? '고른 조건에 맞는 제보가 없습니다. 종류·기종·기간을 넓혀 보세요.'
+      ? '고른 조건에 맞는 제보가 없어요. 종류 · 게임 · 기간을 넓혀 보세요.'
       : hours === null
         ? // 기간이 '전체' 인데도 없다 — 정말 아직 아무도 올리지 않은 것이다.
-          '아직 올라온 제보가 없습니다. 오락실을 열고 대기 인원·기체 컨디션을 알려 주시면 여기에 바로 뜹니다.'
-        : `최근 ${rangeLabel ?? '24시간'} 안에 올라온 제보가 없습니다. 기간을 '전체' 로 넓혀 보거나, 오락실을 열고 지금 상태를 알려 주세요.`;
+          '아직 올라온 제보가 없어요. 오락실을 열고 대기 인원이나 기계 상태를 알려 주면 여기에 바로 떠요.'
+        : `최근 ${rangeLabel ?? '24시간'} 안에 올라온 제보가 없어요. 기간을 '모든 기간' 으로 넓히거나, 오락실을 열고 지금 상태를 알려 주세요.`;
 
   return (
     <div className="feed-page">
@@ -198,9 +230,9 @@ export default function LiveFeed() {
         <div>
           <h1>실시간 제보</h1>
           <p className="muted small">
-            대기 인원 · 기체 컨디션 · 기종 변동. {Math.round(REFRESH_MS / 1000)}초마다 자동
-            갱신됩니다
-            {fetchedAt !== null && ` · 마지막 갱신 ${timeAgo(new Date(fetchedAt).toISOString())}`}
+            대기 인원, 기계 상태, 게임 들어옴·빠짐을 {Math.round(REFRESH_MS / 1000)}초마다 새로
+            불러와요
+            {fetchedAt !== null && ` (${timeAgo(new Date(fetchedAt).toISOString())} 업데이트)`}
           </p>
         </div>
         <button type="button" className="btn btn-sm" onClick={() => void load()}>
@@ -208,25 +240,34 @@ export default function LiveFeed() {
         </button>
       </header>
 
-      {/* <form> 인 이유는 엔터다 — 검색 버튼이 옆에 있으면 엔터로도 눌리기를
-          기대하게 되고, form 의 기본 동작이 그걸 공짜로 해 준다. onKeyDown 에
-          Enter 를 따로 적으면 같은 일을 버튼과 두 곳에서 관리하게 된다. */}
-      <form className="list-search" onSubmit={(e) => { e.preventDefault(); submitSearch(); }}>
+      {/* 엔터는 form 의 기본 제출에 맡기지 않고 useSearchEnter 가 받는다 — 모바일
+          키보드의 입력 키 · 한글 조합 중 엔터에서 기본 제출이 안 먹거나, 먹어도
+          키보드가 결과를 가린 채 남았다 (lib/use-search-enter.ts). <form> 은 검색
+          버튼(submit)을 위해 남긴다. */}
+      <form className="list-search" onSubmit={(e) => { e.preventDefault(); search.submit(); }}>
         <input
+          {...search.inputProps}
           className="search"
           type="search"
           aria-label="제보 검색"
-          placeholder="오락실 이름 · 기종 · 메모 검색"
+          placeholder="오락실 이름 · 게임 · 메모로 찾기"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
-        <button type="submit" className="btn btn-sm btn-primary">
+        {/* 커뮤니티 검색 줄과 같은 모양 — 그쪽은 '글쓰기' 가 주 버튼이라 검색을 보조로 낮췄다 */}
+        <button type="submit" className="btn btn-sm">
           검색
         </button>
         {/* 값이 없을 때 **감추지 않고 끈다** — 감추면 나타나고 사라질 때마다
             오른쪽의 건수 칸이 밀려서, 글자를 치는 중에 줄이 흔들린다
             (app/globals.css 의 .list-search-count 주석과 같은 이유). */}
-        <button type="button" className="btn btn-sm" disabled={q === ''} onClick={clearSearch}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={q === ''}
+          aria-label="검색어 지우기"
+          onClick={clearSearch}
+        >
           지우기
         </button>
       </form>
@@ -246,22 +287,24 @@ export default function LiveFeed() {
         </div>
 
         <select
+          aria-label="기간"
           value={hours === null ? ALL_TIME : String(hours)}
           onChange={(e) => setHours(e.target.value === ALL_TIME ? null : Number(e.target.value))}
         >
           {RANGES.map((r) => (
             <option key={r.label} value={r.hours === null ? ALL_TIME : String(r.hours)}>
-              {/* '전체' 앞에 '최근' 을 붙이면 "최근 전체" 가 된다 */}
-              {r.hours === null ? '전체 기간' : `최근 ${r.label}`}
+              {/* '전체' 앞에 '최근' 을 붙이면 "최근 전체" 가 된다. 빈 목록 문구가 이 이름을 부른다 */}
+              {r.hours === null ? '모든 기간' : `최근 ${r.label}`}
             </option>
           ))}
         </select>
 
         <select
+          aria-label="게임"
           value={machineId}
           onChange={(e) => setMachineId(e.target.value ? Number(e.target.value) : '')}
         >
-          <option value="">모든 기종</option>
+          <option value="">모든 게임</option>
           {machines.map((m) => (
             <option key={m.id} value={m.id}>
               {m.name}
@@ -315,10 +358,10 @@ export default function LiveFeed() {
                   <button
                     type="button"
                     className="btn btn-sm btn-danger feed-del"
-                    title="이 제보를 삭제합니다 (관리자)"
+                    title="이 제보 지우기 (관리자)"
                     onClick={() => void removeReport(r)}
                   >
-                    삭제
+                    지우기
                   </button>
                 )}
               </span>

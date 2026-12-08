@@ -14,11 +14,12 @@ import {
   NOTICE_PIN_LIMIT,
   POPULAR_MIN_LIKES,
   POSTS_PAGE_SIZE,
+  searchWords,
 } from './board-types';
 import { cacheReference, clearReferenceCache } from './cache';
 import { Prisma } from './generated/prisma/client.ts';
 import { recalcPostStats } from './typed-sql';
-import { isRecordNotFound } from './pg-errors';
+import { isForeignKeyViolation, isRecordNotFound } from './pg-errors';
 import { getPrismaClient, iso, TX_OPTIONS, type PrismaTx } from './prisma';
 import { normalizeDoc, type RichDoc } from './rich-text';
 
@@ -57,11 +58,15 @@ function excerptOf(body: string): string {
  * 리듬 기종 전부를 돌려줍니다 — 글이 0건인 게임도 탭에 남깁니다. 글이 있는 게임만
  * 보여주면 새 게임에 첫 글을 쓸 방법이 없어집니다 (닭과 달걀).
  * 리듬게임이 아닌 기종(category='etc')은 제외합니다.
+ * 비트온은 펌프 곡을 손으로 치는 기체라 이야기는 펌프 탭에서 함께 합니다 — 오락실 기종으로만
+ * 따로 두고(migrate-086) 게임 탭은 만들지 않습니다 (2026-11-24 사용자 결정).
  */
+const NO_BOARD_MACHINES = ['BEAT ON (비트온)'];
+
 export async function listBoards(): Promise<Board[]> {
   const prisma = await getPrismaClient();
   const rows = await prisma.machines.findMany({
-    where: { category: 'rhythm' },
+    where: { category: 'rhythm', name: { notIn: NO_BOARD_MACHINES } },
     orderBy: [{ sort_order: 'asc' }, { id: 'asc' }],
     select: { id: true, name: true, short_name: true, _count: { select: { posts: true } } },
   });
@@ -185,12 +190,15 @@ function postsWhere(
   return {
     ...(tab !== null ? { machine_id: tab } : {}),
     ...(category !== null ? { category } : {}),
+    // 낱말마다 "제목 또는 본문에 있다" 를 걸고 전부 만족해야 합니다 (lib/board-types.ts searchWords).
     ...(term !== null
       ? {
-          OR: [
-            { title: { contains: term, mode: 'insensitive' } },
-            { body: { contains: term, mode: 'insensitive' } },
-          ],
+          AND: searchWords(term).map((word) => ({
+            OR: [
+              { title: { contains: word, mode: 'insensitive' as const } },
+              { body: { contains: word, mode: 'insensitive' as const } },
+            ],
+          })),
         }
       : {}),
     ...(minLikes !== null ? { like_count: { gte: minLikes } } : {}),
@@ -696,17 +704,29 @@ export async function deleteCommentAsAdmin(commentId: number): Promise<number | 
  * `setClear` · `setSpecial` 이 이미 같은 모양(원하는 상태를 받음)이라 결도 맞습니다.
  * 두 번 불러도 결과가 같으므로 라우트를 PUT/DELETE 로 열 수 있습니다.
  */
+/**
+ * 추천을 켜거나 끕니다. 켤 때 글이 없으면 null (외래 키 위반).
+ *
+ * 글이 있는지 미리 읽지 않습니다(2026-11-24) — 라우트가 예전에는 getPost 로 확인했는데 그 한 번이
+ * 관계를 따라 SQL 9문장이었습니다. 끌 때는 없는 글이어도 지울 것이 없을 뿐이라, 라우트가 마지막
+ * 재조회(getPost)가 비는 것으로 404 를 냅니다.
+ */
 export async function setLike(
   postId: number,
   playerId: number,
   liked: boolean,
-): Promise<{ liked: boolean }> {
+): Promise<{ liked: boolean } | null> {
   const prisma = await getPrismaClient();
   if (liked) {
-    await prisma.post_likes.createMany({
-      data: [{ post_id: postId, player_id: playerId }],
-      skipDuplicates: true,
-    });
+    try {
+      await prisma.post_likes.createMany({
+        data: [{ post_id: postId, player_id: playerId }],
+        skipDuplicates: true,
+      });
+    } catch (err) {
+      if (isForeignKeyViolation(err)) return null;
+      throw err;
+    }
   } else {
     await prisma.post_likes.deleteMany({ where: { post_id: postId, player_id: playerId } });
   }

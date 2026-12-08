@@ -9,3 +9,12 @@
 # tests/prisma-migrations.test.ts 의 대조도 이게 있어야 통과합니다. 바깥 저장소는 루트의
 # `* text=auto eol=lf` 가 대신하지만, arcade-finder/ 만 올리는 GitHub 저장소에는 그 파일이 없습니다.
 prisma/migrations/** text eol=lf
+
+# 리눅스 서버에서 도는 파일은 LF 로 고정합니다. CRLF 가 섞이면 bash 가 `$'\r': command not found` 로,
+# systemd 가 알 수 없는 값으로 죽습니다. PC(Windows)에서 scp 로 그대로 올리므로 체크아웃 단계에서 막아야 합니다.
+deploy/**/*.sh text eol=lf
+deploy/**/*.service text eol=lf
+deploy/**/*.timer text eol=lf
+deploy/ncp/Caddyfile text eol=lf
+deploy/**/*.yml text eol=lf
+deploy/**/*.example text eol=lf

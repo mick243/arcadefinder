@@ -213,7 +213,7 @@ describe('sendVerificationMail — 실제로 나가는 것', () => {
     const link = sent[0].text.match(/https:\/\/\S+/)?.[0];
     expect(link).toBeDefined();
     // 주소 끝의 슬래시가 겹치지 않아야 한다
-    expect(link).toContain('https://arcade.example.com/api/auth/verify?token=');
+    expect(link).toContain('https://arcade.example.com/verify-email?token=');
 
     const token = new URL(link!).searchParams.get('token')!;
     expect(await consumeVerification(token)).toBe('ok');

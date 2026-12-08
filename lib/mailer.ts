@@ -13,6 +13,9 @@
  * ⚠ 키는 서버에만 있습니다. NEXT_PUBLIC_ 접두사가 붙은 변수를 만들지 마세요 —
  *   붙는 순간 클라이언트 번들에 실려 나갑니다.
  */
+import { logger } from './log';
+
+const log = logger('mail');
 
 const ENDPOINT = 'https://api.resend.com/emails';
 const TIMEOUT_MS = 10_000;
@@ -56,7 +59,7 @@ export async function sendMail(mail: Mail, fetchImpl: typeof fetch = fetch): Pro
 
   if (!key) {
     if (process.env.NODE_ENV === 'production') {
-      console.error('[mail] RESEND_API_KEY 미설정 — 발송하지 않았습니다:', mail.subject);
+      log.error('RESEND_API_KEY 미설정 — 발송하지 않았습니다', { subject: mail.subject });
       return false;
     }
     console.log(
@@ -81,11 +84,11 @@ export async function sendMail(mail: Mail, fetchImpl: typeof fetch = fetch): Pro
     if (!res.ok) {
       // 본문에 이유가 담겨 옵니다(도메인 미인증 등). 주소는 남기지 않습니다 —
       // 로그는 우리 것이 아닐 수 있고, 이메일은 남의 개인정보입니다.
-      console.error(`[mail] 발송 실패 ${res.status} —`, (await res.text()).slice(0, 300));
+      log.error('발송 실패', { status: res.status, body: (await res.text()).slice(0, 300) });
     }
     return res.ok;
   } catch (err) {
-    console.error('[mail] 발송 실패 —', err instanceof Error ? err.message : err);
+    log.error('발송 실패', { err });
     return false;
   }
 }

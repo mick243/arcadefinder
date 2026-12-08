@@ -67,11 +67,16 @@ async function onGet(request: Request) {
 
   if (!wanted) return json(request, { games, machineId, versionId, levels, board: null });
 
+  // 소수 필터 — 그 레벨에 실제로 있는 이름일 때만 받는다. 이상한 값은 거르지 않음(null)으로 둔다
+  const subRaw = searchParams.get('sub');
+  const sub = subRaw !== null && wanted.labels?.some((l) => l.label === subRaw) ? subRaw : null;
+
   const board = await getTierBoard({
     machineId,
     versionId,
     mode: wanted.mode,
     level: wanted.level,
+    sub,
     playerId: await sessionPlayerId(request),
   });
   return json(request, { games, machineId, versionId, levels, board });

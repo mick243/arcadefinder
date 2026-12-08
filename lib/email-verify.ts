@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { isEmailMaskingOn } from './email-mask';
 import { isMailConfigured, sendMail } from './mailer';
 import { getPrismaClient, TX_OPTIONS } from './prisma';
 
@@ -7,7 +8,8 @@ import { getPrismaClient, TX_OPTIONS } from './prisma';
  *
  * 흐름은 세 단계입니다.
  *   1. issueVerification()  토큰을 만들어 DB 에 **해시로** 넣고 원문을 돌려줍니다
- *   2. 메일의 링크 = `/api/auth/verify?token=<원문>`
+ *   2. 메일의 링크 = `/verify-email?token=<원문>` (화면) → 사용자가 버튼을 누르면 `POST /api/auth/verify`
+ *      (예전 링크 `/api/auth/verify?token=` 은 아무것도 바꾸지 않고 이 화면으로 보냅니다 — 2026-11-29)
  *   3. consumeVerification()  해시로 찾아 맞으면 players.email_verified_at 을 채웁니다
  *
  * **로그인을 막지 않습니다.** 확인 전에도 둘러보고 글을 씁니다 — 관문으로 두면
@@ -195,7 +197,8 @@ export type SendResult =
   | { ok: true; email: string }
   | {
       ok: false;
-      reason: 'no-email' | 'already-verified' | 'gone' | 'too-soon' | 'send-failed';
+      /** masked — 이메일을 가려서 저장하는 중이라 보낼 주소가 없다 (lib/email-mask.ts) */
+      reason: 'no-email' | 'already-verified' | 'gone' | 'too-soon' | 'send-failed' | 'masked';
       retryAfterS?: number;
     };
 
@@ -208,28 +211,36 @@ export type SendResult =
  * **가입 응답을 붙잡지 마세요.** 메일 API 가 느리거나 죽으면 가입이 통째로
  * 실패합니다. 라우트에서 `after()` 로 감싸 응답을 먼저 보내고 이걸 뒤에서
  * 돌립니다 (재발송은 반대 — 사용자가 결과를 보고 있으므로 기다립니다).
+ *
+ * 이메일을 가려서 저장하는 동안에는 **토큰도 만들지 않고** 돌아갑니다. 가린 주소로는 받는
+ * 사람이 없고, 발급 기록을 남기면 그 표에도 주소 사본이 하나 더 생깁니다.
  */
 export async function sendVerificationMail(
   playerId: number,
   baseUrl: string,
   options: { throttle?: boolean } = {},
 ): Promise<SendResult> {
+  if (isEmailMaskingOn()) return { ok: false, reason: 'masked' };
+
   const issued = await issueVerification(playerId, { skipThrottle: !options.throttle });
   if (!issued.ok) return { ok: false, reason: issued.reason, retryAfterS: issued.retryAfterS };
 
   const base = baseUrl.replace(/\/+$/, '');
-  const link = `${base}/api/auth/verify?token=${encodeURIComponent(issued.token)}`;
+  // 화면으로 보냅니다 — GET 으로 바로 확인하면 메일 보안 검사가 링크를 미리 열어 확인을 써 버립니다
+  const link = `${base}/verify-email?token=${encodeURIComponent(issued.token)}`;
 
   const sent = await sendMail({
     to: issued.email,
     subject: '[오락실 파인더] 이메일 주소를 확인해 주세요',
+    // 텍스트판과 HTML판(verificationHtml)은 같은 내용입니다 — 한쪽만 고치지 마세요.
     text: [
-      '오락실 파인더 가입을 환영합니다.',
+      '오락실 파인더 가입을 환영해요.',
       '',
-      '아래 주소를 열면 이메일 확인이 끝납니다. 24시간 동안 유효합니다.',
+      '아래 주소를 열면 이메일 확인이 끝나요.',
       link,
       '',
-      '본인이 가입한 것이 아니라면 이 메일을 버리시면 됩니다 — 확인하지 않은 주소로는 아무 일도 일어나지 않습니다.',
+      '링크는 24시간 동안 열려 있어요.',
+      '직접 가입한 적이 없다면 이 메일은 무시해도 돼요. 확인하지 않은 주소로는 아무 일도 일어나지 않아요.',
     ].join('\n'),
     html: verificationHtml(link),
   });
@@ -247,13 +258,13 @@ export async function sendVerificationMail(
 function verificationHtml(link: string): string {
   return `<div style="font-family:-apple-system,'Malgun Gothic',sans-serif;line-height:1.7;color:#1a172a;max-width:520px">
   <h2 style="font-size:20px;margin:0 0 16px">이메일 주소를 확인해 주세요</h2>
-  <p style="margin:0 0 20px">오락실 파인더 가입을 환영합니다. 아래 버튼을 누르면 확인이 끝납니다.</p>
+  <p style="margin:0 0 20px">오락실 파인더 가입을 환영해요. 아래 버튼을 누르면 이메일 확인이 끝나요.</p>
   <p style="margin:0 0 20px">
     <a href="${link}" style="display:inline-block;background:#5b3fd9;color:#fff;text-decoration:none;padding:11px 20px;border-radius:4px;font-weight:700">이메일 확인하기</a>
   </p>
   <p style="margin:0 0 8px;font-size:13px;color:#4a4560">버튼이 눌리지 않으면 아래 주소를 복사해 주소창에 붙여 넣어 주세요.</p>
   <p style="margin:0 0 20px;font-size:13px;word-break:break-all"><a href="${link}" style="color:#5b3fd9">${link}</a></p>
-  <p style="margin:0;font-size:13px;color:#6e687f">링크는 24시간 동안 유효합니다. 본인이 가입한 것이 아니라면 이 메일을 버리시면 됩니다 — 확인하지 않은 주소로는 아무 일도 일어나지 않습니다.</p>
+  <p style="margin:0;font-size:13px;color:#6e687f">링크는 24시간 동안 열려 있어요. 직접 가입한 적이 없다면 이 메일은 무시해도 돼요. 확인하지 않은 주소로는 아무 일도 일어나지 않아요.</p>
 </div>`;
 }
 

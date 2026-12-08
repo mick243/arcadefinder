@@ -11,7 +11,7 @@ import {
 } from 'react';
 import ChatBot from './ChatBot';
 import type { SearchOutcome } from '@/lib/chat-types';
-import type { ChatConstraints } from '@/lib/query-constraints';
+import type { ChatConstraints, MentionedPlace } from '@/lib/query-constraints';
 import type { PartialOrder, PriorityOrder } from '@/lib/recommend';
 
 /**
@@ -32,9 +32,31 @@ import type { PartialOrder, PriorityOrder } from '@/lib/recommend';
  */
 
 export interface ChatSearchApi {
-  onSearch: (order: PriorityOrder, constraints: ChatConstraints | null) => SearchOutcome;
+  /**
+   * `clearConditions` 면 목록에 걸려 있던 반경과 기종 필터를 풀고 찾습니다 — 결과 0곳 말풍선의
+   * '조건 풀고 다시 찾기'. 문장에 적힌 기종(constraints)은 그대로 씁니다.
+   */
+  onSearch: (
+    order: PriorityOrder,
+    constraints: ChatConstraints | null,
+    options?: { clearConditions?: boolean },
+  ) => SearchOutcome;
   extract: (text: string) => ChatConstraints;
+  /** 문장의 지역 이름을 좌표로 (/api/places). 못 찾거나 실패하면 null */
+  locate: (query: string) => Promise<MentionedPlace | null>;
+  /**
+   * 지금의 기준점 (내 위치를 따라가는 중이면 그 좌표, 아니면 붙잡아 둔 지도 기준점). 없으면 null.
+   * 자유 질문에 실어 보내 "내 근처" 를 가까운 순으로 찾게 합니다 — 서버는 거리 계산에만 쓰고
+   * 모델에는 보내지 않습니다 (lib/chat-tools.ts ChatToolContext.near).
+   */
+  origin: () => { lat: number; lng: number } | null;
   initialOrder: PartialOrder;
+  /**
+   * 기종 목록과 첫 오락실 목록을 받았는지. 이게 false 인 동안 extract 는 빈 사전으로
+   * 대조해 문장의 기종·오락실을 놓칩니다 — 다른 화면에서 넘어온 질문(?ask=)은 이것이
+   * true 가 될 때까지 기다립니다 (ChatBot.tsx).
+   */
+  ready: boolean;
 }
 
 interface ContextValue {

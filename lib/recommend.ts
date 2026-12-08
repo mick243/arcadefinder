@@ -22,15 +22,16 @@ import type { Arcade, ArcadeMachine } from './types';
 export type FactorKey = 'condition' | 'wait' | 'distance';
 
 /**
- * 항목별 무게. **화면에 나가지 않는 내부 값**입니다 — 사용자가 고르는 건
- * 1·2·3순위뿐이고, 그게 몇 점인지는 PRIORITY_POINTS 가 정합니다.
+ * 항목별 무게. **고르는 화면에는 나가지 않는 내부 값**입니다 — 사용자가 고르는 건
+ * 1·2·3순위뿐이고, 그게 몇 점인지는 PRIORITY_POINTS 가 정합니다. 결과 말풍선만
+ * 그 비율을 한 줄로 밝힙니다 (describeScoring).
  */
 export type Weights = Record<FactorKey, number>;
 
 export const FACTORS: { key: FactorKey; label: string; hint: string }[] = [
-  { key: 'condition', label: '기체 컨디션', hint: '발판·버튼 상태 (등록값 + 제보 종합)' },
-  { key: 'wait', label: '대기 인원', hint: '지금 줄 서 있는 사람 수 제보' },
-  { key: 'distance', label: '거리', hint: '현재 기준점에서의 직선 거리' },
+  { key: 'condition', label: '기계 상태', hint: '발판·버튼 상태 (처음 적힌 값과 알려 준 상태를 합쳐서)' },
+  { key: 'wait', label: '대기 인원', hint: '지금 줄 서 있다고 알려 준 사람 수' },
+  { key: 'distance', label: '거리', hint: '지금 기준 위치에서 잰 직선 거리' },
 ];
 
 /** 셋을 똑같이 봅니다 — 어느 하나를 기본값으로 밀어 줄 근거가 없습니다 */
@@ -40,7 +41,8 @@ export const DEFAULT_WEIGHTS: Weights = { condition: 3, wait: 3, distance: 3 };
 
 /**
  * 사용자가 고르는 것은 **1·2·3순위** 세 칸뿐입니다. 그 순위가 몇 점짜리
- * 무게인지는 여기서만 정해지고 화면에는 나가지 않습니다.
+ * 무게인지는 여기서만 정해지고 고르는 화면에는 나가지 않습니다 — 결과를 받은
+ * 뒤에 "75점" 이 무슨 뜻인지 묻는 사람에게만 비율로 답합니다 (describeScoring).
  *
  * 슬라이더나 %를 걷어낸 이유: 저울의 눈금을 보여 주면 "컨디션 63%" 가 무슨
  * 뜻인지 설명할 자리가 필요해집니다. 정작 사람이 답할 수 있는 질문은
@@ -55,6 +57,16 @@ export const PRIORITY_POINTS = [5, 3, 2] as const;
 
 /** 1순위 → 2순위 → 3순위. 세 항목이 겹치지 않게 한 번씩 들어갑니다 */
 export type PriorityOrder = [FactorKey, FactorKey, FactorKey];
+
+/**
+ * 아무도 순서를 고르지 않았을 때 도우미가 쓰는 순서 — 거리 → 대기 인원 → 기체 컨디션.
+ *
+ * 거리가 1순위인 이유: 셋 중 **늘 값이 있는 것은 거리뿐**입니다. 대기·컨디션은 제보로
+ * 채워지는데 아직 대부분 비어 있어(근거 없으면 가운데 값), 그쪽을 1순위로 두면 순위가
+ * 사실상 이름순이 됩니다. 대기가 컨디션보다 앞인 건 "지금 바로 할 수 있나" 가 더 급해서입니다.
+ * 고른 순서가 있으면 그쪽이 이깁니다 (lib/use-priority.ts).
+ */
+export const DEFAULT_ORDER: PriorityOrder = ['distance', 'wait', 'condition'];
 
 /** 순위가 아직 다 안 정해졌을 때의 한 칸 */
 export type PartialOrder = (FactorKey | null)[];
@@ -74,7 +86,7 @@ export function weightsFromOrder(order: PriorityOrder): Weights {
   return weights;
 }
 
-/** '거리 → 기체 컨디션 → 대기 인원' — 확인 문구용 */
+/** '1순위 거리 · 2순위 기계 상태 · 3순위 대기 인원' — 확인 문구용 */
 export function describeOrder(order: PriorityOrder): string {
   return order
     .map((key, i) => `${i + 1}순위 ${FACTORS.find((f) => f.key === key)!.label}`)
@@ -162,7 +174,7 @@ function scoreCondition(machines: ArcadeMachine[]): FactorScore {
   const values = machines.map(machineCondition).filter((v): v is number => v !== null);
 
   if (values.length === 0) {
-    return { score: NEUTRAL, known: false, label: '컨디션 정보 없음' };
+    return { score: NEUTRAL, known: false, label: '상태 정보 없음' };
   }
 
   // 관심 기종이 여러 개면 **평균**입니다. 셋 중 하나만 좋은 곳보다 셋 다
@@ -173,7 +185,7 @@ function scoreCondition(machines: ArcadeMachine[]): FactorScore {
     // 1~5 눈금을 0~1 로. 최저값 1 이 0점이어야 5칸이 고르게 벌어집니다.
     score: clamp01((avg - 1) / 4),
     known: true,
-    label: `컨디션 ${avg.toFixed(1)}/5`,
+    label: `상태 ${avg.toFixed(1)}/5`,
   };
 }
 
@@ -219,7 +231,7 @@ function scoreWait(machines: ArcadeMachine[]): FactorScore {
 
 function scoreDistance(km: number | null, radiusKm: number): FactorScore {
   if (km === null) {
-    return { score: NEUTRAL, known: false, label: '기준점 없음' };
+    return { score: NEUTRAL, known: false, label: '기준 위치 없음' };
   }
   // 반경 안에서만 줄을 세웁니다. "10km 대비 몇 %" 같은 고정 기준을 쓰면
   // 반경 1km 로 좁혀 놨을 때 후보들의 거리 점수가 전부 0.9 대로 뭉쳐
@@ -310,13 +322,44 @@ export function rankArcades({
 
 /** "가까워서 1위" — 순위의 근거를 한 마디로. 근거가 없으면 그렇다고 말합니다 */
 export function rankReason(scored: ScoredArcade): string {
-  if (scored.topFactor === null) return '비교할 정보가 아직 없습니다';
+  if (scored.topFactor === null) return '비교할 정보가 아직 없어요';
   const reason: Record<FactorKey, string> = {
-    condition: '기체 상태가 좋아서',
+    condition: '기계 상태가 좋아서',
     wait: '지금 바로 할 수 있어서',
     distance: '가까워서',
   };
   return reason[scored.topFactor];
+}
+
+/**
+ * 근거 없이 가운데 값(NEUTRAL)으로 들어간 항목의 이름들 — "대기 인원·기체 컨디션 정보 없음".
+ *
+ * 제보가 비어 있으면 모든 후보가 그 항목에서 같은 점수를 받아, 점수 차이는 거의
+ * 거리 하나에서 나옵니다. 그런데 말풍선에 "75점" 만 찍으면 대기·컨디션까지 따져서
+ * 나온 점수로 읽힙니다 (2026-10-22 첫 사용자 점검). 어느 항목이 비어 있었는지를
+ * 점수 옆에 같이 적어야 그 숫자를 믿을 만큼만 믿습니다.
+ *
+ * 가중치가 0 인 항목은 빼고 셉니다 — 보지 않은 항목은 "정보 없음" 도 아닙니다.
+ */
+export function missingFactors(scored: ScoredArcade, weights: Weights): string[] {
+  return FACTORS.filter((f) => weights[f.key] > 0 && !scored.factors[f.key].known).map(
+    (f) => f.label,
+  );
+}
+
+/**
+ * 점수가 무엇인지 한 줄 — 챗봇 탐색 결과 끝에 붙입니다.
+ *
+ * 비율은 PRIORITY_POINTS 에서, "절반" 은 NEUTRAL 에서 만듭니다. 숫자를 문장에 박아
+ * 두면 가중치를 바꿀 때 말과 계산이 갈립니다.
+ */
+export function describeScoring(): string {
+  const sum = PRIORITY_POINTS.reduce((a, b) => a + b, 0);
+  const shares = PRIORITY_POINTS.map((p, i) => `${i + 1}순위 ${Math.round((p / sum) * 100)}%`).join(
+    ' · ',
+  );
+  const neutral = NEUTRAL === 0.5 ? '절반' : `${Math.round(NEUTRAL * 100)}%`;
+  return `점수는 100점 만점입니다. ${shares}씩 나눠 주고, 정보가 없는 항목은 그 몫의 ${neutral}만 줍니다.`;
 }
 
 // ─── 목록 순서 · 페이지 ──────────────────────────────────────
@@ -330,15 +373,34 @@ export function byDistanceThenName(a: ScoredArcade, b: ScoredArcade): number {
 }
 
 /**
+ * 리뷰가 적은 평균을 믿기 전에 미리 깔아 두는 리뷰 — '보통'(3점) 5개 분량입니다.
+ * 5.0(1건)은 3.33, 4.8(40건)은 4.60 이 되어 후자가 앞섭니다. 리뷰가 쌓일수록
+ * 깔아 둔 값의 무게가 줄어 실제 평균에 가까워집니다.
+ */
+const RATING_PRIOR_MEAN = 3;
+const RATING_PRIOR_WEIGHT = 5;
+
+/** 정렬에 쓰는 평점 — 평균을 리뷰 수만큼만 믿습니다. 리뷰가 없으면 null */
+export function rankingRating(ratingAvg: number | null, reviewCount: number): number | null {
+  if (reviewCount <= 0 || ratingAvg === null) return null;
+  return (
+    (RATING_PRIOR_MEAN * RATING_PRIOR_WEIGHT + ratingAvg * reviewCount) /
+    (RATING_PRIOR_WEIGHT + reviewCount)
+  );
+}
+
+/**
  * 평점 높은 순. 평점이 없는 곳은 **뒤로** 갑니다 (0점이 아니라 '모름' 입니다).
  *
- * 같은 평점이면 리뷰가 많은 쪽이 먼저입니다 — 5.0(1건)과 4.8(40건) 중 앞에
- * 둘 것은 후자에 가깝지만, 그 판단까지 여기서 하지는 않습니다. 리뷰 수는
- * 같은 점수 안에서만 씁니다. 마지막은 이름으로 닫아 순서가 흔들리지 않게 합니다.
+ * 평균을 그대로 줄 세우면 리뷰 1건짜리 5.0 이 40건짜리 4.8 을 앞섭니다. 평점이 있는
+ * 곳이 거의 없던 2026-10-28 QA 에서는 방금 만든 계정의 별 하나로 서울 목록 1위가
+ * 됐습니다. 그래서 리뷰 수를 함께 보는 rankingRating 으로 줄 세웁니다(화면에 보이는
+ * 평균은 그대로입니다). 같으면 리뷰가 많은 쪽, 마지막은 이름으로 닫아 순서가
+ * 흔들리지 않게 합니다.
  */
 export function byRatingThenName(a: ScoredArcade, b: ScoredArcade): number {
-  const ra = a.arcade.reviewCount > 0 ? (a.arcade.ratingAvg ?? -1) : -1;
-  const rb = b.arcade.reviewCount > 0 ? (b.arcade.ratingAvg ?? -1) : -1;
+  const ra = rankingRating(a.arcade.ratingAvg, a.arcade.reviewCount) ?? -1;
+  const rb = rankingRating(b.arcade.ratingAvg, b.arcade.reviewCount) ?? -1;
   if (ra !== rb) return rb - ra;
   if (a.arcade.reviewCount !== b.arcade.reviewCount) {
     return b.arcade.reviewCount - a.arcade.reviewCount;

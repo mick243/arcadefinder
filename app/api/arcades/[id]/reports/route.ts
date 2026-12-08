@@ -1,14 +1,15 @@
 import { NextResponse } from 'next/server';
 import { json } from '@/lib/http';
-import { badId, badJson, handle, invalid, parseId } from '@/lib/api-errors';
-import { getArcade } from '@/lib/arcades';
-import { clientKey, sessionPlayerId } from '@/lib/auth';
+import { badId, conflict, handle, notFound, parseBody, parseId, tooMany } from '@/lib/api-errors';
+import { clientKey, getSession } from '@/lib/auth';
 import { consume, limitFromEnv, retryAfterLabel, TEN_MINUTES_MS } from '@/lib/rate-limit';
 import {
+  ArcadeNotFoundError,
   CabinetNotFoundError,
   createReport,
   listReports,
   MachineNotAtArcadeError,
+  UnknownMachineError,
 } from '@/lib/reports';
 import { reportInputSchema } from '@/lib/validation';
 
@@ -56,28 +57,20 @@ async function onGet(request: Request, ctx: Ctx) {
  * 응답에 갱신된 오락실을 함께 실어 보냅니다. 있어요/없어졌어요 제보는
  * 임계값이 차는 순간 보유 기종 목록을 바꾸므로, 클라이언트가 목록을 다시
  * 받아오지 않아도 화면과 DB 가 어긋나지 않게 하기 위해서입니다.
+ *
+ * 오락실이 있는지는 미리 보지 않습니다 — createReport 가 저장하면서 알아내고
+ * ArcadeNotFoundError 로 알려 줍니다(2026-11-24 · 왕복 줄이기, lib/reports.ts).
+ * 그래서 없는 오락실에 보낸 제보도 시도 횟수에는 셉니다.
  */
 async function onPost(request: Request, ctx: Ctx) {
   const arcadeId = parseId((await ctx.params).id);
   if (arcadeId === null) return badId();
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return badJson();
-  }
+  const body = await parseBody(request, reportInputSchema);
+  if (!body.ok) return body.response;
 
-  const parsed = reportInputSchema.safeParse(body);
-  if (!parsed.success) {
-    return invalid(parsed.error);
-  }
-
-  if (!(await getArcade(arcadeId))) {
-    return NextResponse.json({ error: '오락실을 찾을 수 없습니다' }, { status: 404 });
-  }
-
-  const playerId = await sessionPlayerId(request);
+  const session = await getSession(request);
+  const playerId = session?.playerId ?? null;
   const ip = playerId === null ? clientKey(request) : null;
   const [key, limit] =
     playerId !== null
@@ -87,27 +80,28 @@ async function onPost(request: Request, ctx: Ctx) {
         : [`report:anon:arcade:${arcadeId}`, ANON_PER_ARCADE_LIMIT];
   const quota = await consume(key, limit, TEN_MINUTES_MS);
   if (!quota.allowed) {
-    return NextResponse.json(
-      { error: `제보가 너무 잦습니다. ${retryAfterLabel(quota.retryAfterMs)} 뒤에 다시 시도해 주세요` },
-      { status: 429, headers: { 'Retry-After': String(Math.ceil(quota.retryAfterMs / 1000)) } },
+    return tooMany(
+      `짧은 시간에 제보를 많이 보냈어요. ${retryAfterLabel(quota.retryAfterMs)} 뒤에 다시 알려 주세요`,
+      quota.retryAfterMs,
     );
   }
 
   try {
     const result = await createReport({
-      ...parsed.data,
+      ...body.value,
       arcadeId,
       playerId,
+      nickname: session?.nickname ?? null,
     });
-    return NextResponse.json(
-      { ...result, arcade: await getArcade(arcadeId) },
-      { status: 201 },
-    );
+    return NextResponse.json(result, { status: 201 });
   } catch (err) {
+    if (err instanceof ArcadeNotFoundError || err instanceof UnknownMachineError) {
+      return notFound(err.message);
+    }
     // 둘 다 "화면이 낡았다" 는 뜻이라 409 — 입력이 틀린 게 아니라 그 사이에
     // 보유 기종/대수가 바뀐 것이다.
     if (err instanceof MachineNotAtArcadeError || err instanceof CabinetNotFoundError) {
-      return NextResponse.json({ error: err.message }, { status: 409 });
+      return conflict(err.message);
     }
     throw err;
   }

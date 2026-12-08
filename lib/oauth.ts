@@ -2,6 +2,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { appOrigin } from './app-url';
 import { openPayload, sealPayload } from './auth';
 import type { OAuthProviderId } from './oauth-types';
+import { logger } from './log';
+
+const log = logger('oauth');
 
 /**
  * 소셜 로그인 (Google · 카카오 · 네이버).
@@ -283,7 +286,7 @@ export async function exchangeCode(params: {
   const json = (await res.json().catch(() => null)) as { access_token?: unknown } | null;
   const token = json && typeof json.access_token === 'string' ? json.access_token : null;
   if (!token) {
-    console.warn(`[oauth] ${params.provider} 토큰 교환 실패 — ${res.status}`);
+    log.warn('토큰 교환 실패', { provider: params.provider, status: res.status });
     return null;
   }
   return token;
@@ -299,7 +302,7 @@ export async function fetchProfile(
     cache: 'no-store',
   });
   if (!res.ok) {
-    console.warn(`[oauth] ${provider} 프로필 조회 실패 — ${res.status}`);
+    log.warn('프로필 조회 실패', { provider, status: res.status });
     return null;
   }
 

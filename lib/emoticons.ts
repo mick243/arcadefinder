@@ -9,6 +9,7 @@ import {
 import type { Prisma } from './generated/prisma/client.ts';
 import { isUniqueViolation } from './pg-errors';
 import { getPrismaClient, iso } from './prisma';
+import { parsePaging } from './paging';
 
 /**
  * 그림 이모티콘 (db/migrate-062-emoticons.sql · 064 soft delete).
@@ -29,7 +30,7 @@ const url = (id: number): string => `/api/emoticons/${id}/image`;
 
 export class EmoticonNameTakenError extends Error {
   constructor() {
-    super('같은 이름의 이모티콘이 이미 있습니다');
+    super('같은 이름의 이모티콘이 이미 있어요. 다른 이름을 써 주세요');
   }
 }
 
@@ -188,32 +189,21 @@ export async function renameEmoticon(id: number, name: string): Promise<boolean>
 // ─── 관리 페이지 ───────────────────────────────────────────
 
 export interface EmoticonAdminQuery {
-  /** 1-based */
-  page: number;
-  pageSize: number;
+  /** 한 번에 받을 수 · 건너뛸 수 — 쪽 나누기 규칙은 lib/paging.ts (2026-11-30 에 page · pageSize 에서 바꿈) */
+  limit: number;
+  offset: number;
   status: EmoticonStatus;
   /** 이름 부분 일치 (대소문자 무시). 빈 문자열이면 전체 */
   q: string;
 }
 
 /** 쿼리스트링에서 온 값을 다듬습니다. 잘못된 값은 400 이 아니라 기본값 — 목록 화면은 늘 떠야 합니다 */
-export function normalizeAdminQuery(input: {
-  page?: unknown;
-  pageSize?: unknown;
-  status?: unknown;
-  q?: unknown;
-}): EmoticonAdminQuery {
-  const page = Number(input.page);
-  const pageSize = Number(input.pageSize);
-  const status = String(input.status ?? '');
+export function normalizeAdminQuery(params: URLSearchParams): EmoticonAdminQuery {
+  const status = String(params.get('status') ?? '');
   return {
-    page: Number.isInteger(page) && page > 0 ? page : 1,
-    pageSize:
-      Number.isInteger(pageSize) && pageSize > 0
-        ? Math.min(pageSize, EMOTICON_ADMIN_PAGE_SIZE_MAX)
-        : EMOTICON_ADMIN_PAGE_SIZE,
+    ...parsePaging(params, { defaultLimit: EMOTICON_ADMIN_PAGE_SIZE, maxLimit: EMOTICON_ADMIN_PAGE_SIZE_MAX }),
     status: status === 'deleted' || status === 'all' ? status : 'live',
-    q: normalizeName(input.q),
+    q: normalizeName(params.get('q') ?? undefined),
   };
 }
 
@@ -244,8 +234,8 @@ export async function listEmoticonsForAdmin(
     prisma.emoticons.findMany({
       where,
       orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      skip: (query.page - 1) * query.pageSize,
-      take: query.pageSize,
+      skip: query.offset,
+      take: query.limit,
       select: {
         id: true,
         name: true,

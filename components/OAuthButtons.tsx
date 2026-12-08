@@ -1,7 +1,8 @@
-import { OAUTH_LABELS, OAUTH_PROVIDERS, type OAuthProviderId } from '@/lib/oauth-types';
+import { ENABLED_OAUTH_PROVIDERS, OAUTH_LABELS, type OAuthProviderId } from '@/lib/oauth-types';
 
 /**
- * 소셜 로그인 버튼 줄 (Google · 카카오 · 네이버).
+ * 소셜 로그인 버튼 줄 (Google · 카카오 · 네이버 중 **켜 둔 것만** —
+ * lib/oauth-types.ts 의 ENABLED_OAUTH_PROVIDERS. 2026-10-01 부터 카카오는 꺼 둠).
  *
  * `<a>` 입니다 — fetch 가 아니라 **주소창이 통째로 제공자에게 넘어가야** 합니다.
  * 인가 화면은 우리 도메인 밖이라 XHR 로는 열 수 없고, 사용자도 지금 어디에
@@ -15,10 +16,13 @@ import { OAUTH_LABELS, OAUTH_PROVIDERS, type OAuthProviderId } from '@/lib/oauth
  * 로그인/가입 두 화면이 같은 줄을 씁니다. 소셜은 "가입" 과 "로그인" 이 같은
  * 동작이라(처음이면 계정이 생기고, 아니면 그 계정으로 들어옵니다) 버튼도 하나면
  * 충분합니다 — 대신 문구를 화면마다 `verb` 로 바꿉니다.
+ *
+ * 문구는 "Google로 로그인하기" 처럼 **누르면 무엇이 되는지**를 씁니다
+ * (docs/DESIGN-GUIDE.md §2-7). 세 제공자 이름이 모두 받침 없음·ㄹ받침이라 조사는 '로' 하나입니다.
  */
 export default function OAuthButtons({
   next,
-  verb = '로그인',
+  verb = '로그인하기',
 }: {
   /** 끝나고 돌아갈 앱 안쪽 경로 */
   next: string;
@@ -32,7 +36,7 @@ export default function OAuthButtons({
         <span>또는</span>
       </p>
       <div className="oauth-list">
-        {OAUTH_PROVIDERS.map((id) => (
+        {ENABLED_OAUTH_PROVIDERS.map((id) => (
           <a
             key={id}
             className={`btn btn-oauth btn-oauth-${id}`}
@@ -40,8 +44,7 @@ export default function OAuthButtons({
           >
             <ProviderIcon id={id} />
             <span>
-              {OAUTH_LABELS[id]}
-              {verb ? ` ${verb}` : ''}
+              {OAUTH_LABELS[id]}로 {verb}
             </span>
           </a>
         ))}

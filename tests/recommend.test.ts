@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_WEIGHTS,
   PRIORITY_POINTS,
+  describeScoring,
   favoritesFirst,
   isCompleteOrder,
+  missingFactors,
   pageOfArcade,
   pageSlice,
   rankArcades,
+  rankingRating,
   rankReason,
   selectedFirst,
   sortForList,
@@ -194,7 +197,36 @@ describe('정보가 없을 때', () => {
       radiusKm: 5,
     });
     expect(s.topFactor).toBeNull();
-    expect(rankReason(s)).toBe('비교할 정보가 아직 없습니다');
+    expect(rankReason(s)).toBe('비교할 정보가 아직 없어요');
+  });
+
+  it('근거 없이 가운데 값으로 들어간 항목을 이름으로 돌려준다 — 말풍선이 점수 옆에 적는다', () => {
+    // 제보가 하나도 없는 곳 — 거리만 근거가 있다. 어뮤즈타운 "75점" 이 이 모양이었다.
+    const a = arcade('A', { km: 0, machines: [machine(1)] });
+    const weights = weightsFromOrder(['distance', 'wait', 'condition']);
+    const [s] = rankArcades({ arcades: [a], origin: ORIGIN, weights, radiusKm: 5 });
+    expect(s.score).toBe(75); // 거리 50 + (대기 30 + 컨디션 20) 의 절반
+    expect(missingFactors(s, weights)).toEqual(['기계 상태', '대기 인원']); // 항목 이름은 UX 라이팅 지침의 쉬운 말 (2026-11-20)
+  });
+
+  it('가중치 0 인 항목은 "정보 없음" 으로 세지 않는다 — 보지 않은 항목이다', () => {
+    const a = arcade('A', { km: 0, machines: [machine(1)] });
+    const weights: Weights = { condition: 0, wait: 0, distance: 5 };
+    const [s] = rankArcades({ arcades: [a], origin: ORIGIN, weights, radiusKm: 5 });
+    expect(missingFactors(s, weights)).toEqual([]);
+  });
+});
+
+describe('점수 설명 (describeScoring)', () => {
+  it('비율은 PRIORITY_POINTS 에서 나온다 — 가중치를 바꾸면 말도 따라 바뀐다', () => {
+    const sum = PRIORITY_POINTS.reduce((a, b) => a + b, 0);
+    for (const [i, p] of PRIORITY_POINTS.entries()) {
+      expect(describeScoring()).toContain(`${i + 1}순위 ${Math.round((p / sum) * 100)}%`);
+    }
+  });
+
+  it('정보 없는 항목이 몫의 절반을 받는다는 사실을 밝힌다', () => {
+    expect(describeScoring()).toContain('그 몫의 절반');
   });
 });
 
@@ -551,6 +583,22 @@ describe('sortForList(rating) — 기준점이 없을 때의 순서', () => {
   it('평점·리뷰가 같으면 이름순 — 순서가 흔들리지 않게', () => {
     const list = [withRating(1, '나', 4, 2), withRating(2, '가', 4, 2)];
     expect(sortForList(list, 'rating').map((x) => x.arcade.name)).toEqual(['가', '나']);
+  });
+
+  it('리뷰 1건짜리 5.0 은 리뷰 많은 4.6 을 앞서지 못한다 — 새 계정 별 하나로 1위가 되던 문제', () => {
+    const list = [withRating(1, '5.0점 1건', 5, 1), withRating(2, '4.6점 30건', 4.6, 30)];
+    expect(sortForList(list, 'rating').map((x) => x.arcade.name)).toEqual([
+      '4.6점 30건',
+      '5.0점 1건',
+    ]);
+  });
+
+  it('리뷰가 쌓이면 실제 평균에 가까워진다', () => {
+    expect(rankingRating(5, 1)).toBeCloseTo(3.33, 2);
+    expect(rankingRating(4.8, 40)).toBeCloseTo(4.6, 2);
+    expect(rankingRating(4, 1000)).toBeCloseTo(4, 2);
+    expect(rankingRating(null, 3)).toBeNull();
+    expect(rankingRating(5, 0)).toBeNull();
   });
 
   it('리뷰가 0건이면 평점 값이 남아 있어도 뒤로 — 캐시가 어긋난 경우', () => {

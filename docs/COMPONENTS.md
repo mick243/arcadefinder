@@ -34,7 +34,7 @@
 - **접근성**: 래퍼 `title`로 잘린 긴 OAuth 닉네임 보완, `<strong>`/`<em>` 시맨틱.
 
 ### AuthMenu (~70줄)
-로그인/로그아웃 진입점. `next`로 `pathname`만 넘깁니다 — `useSearchParams`를 쓰면 모든 페이지가 정적 생성에서 빠지기 때문.
+로그인/로그아웃 진입점. `next`로 `pathname`만 넘깁니다. `useSearchParams`를 쓰면 모든 페이지가 정적 생성에서 빠지기 때문입니다.
 - **상태**: `useSession`, `busy`. 로그아웃은 `POST /api/auth/logout` → `setSession(null)`.
 - **접근성**: 요청 중 `disabled` 처리. 로그아웃 완료를 알리는 라이브 리전 없음.
 
@@ -47,23 +47,28 @@
 
 ## 2. 인증 · 계정
 
-### LoginForm (~167줄)
-`/login` 전체 화면. 아이디/비밀번호·회원가입·OAuth 세 경로가 합류합니다. `?next=`는 `safeNext()`로 정제(오픈 리다이렉트 방어), `?error=`는 OAuth 실패 코드를 한국어 메시지로 변환. 이미 로그인 상태면 리다이렉트하지 않고 "이미 로그인되어 있습니다" + 로그아웃 버튼을 보여줍니다(계정 전환 의도 존중). 성공 시 `router.replace`로 뒤로가기에 폼이 남지 않게 합니다.
-- **접근성**: `<label>` 래핑, `autoComplete="username"/"current-password"`, Enter 제출. 오류 문단이 `aria-live` 아님(개선 항목).
+> 2026-09-29 — 네 화면 모두 [DESIGN-GUIDE.md](DESIGN-GUIDE.md) §1-2 "1화면 1행동" 으로 다시 짰습니다.
+> 카드마다 주 버튼은 `btn-primary btn-block` 하나이고, 보조 행동은 `.btn-link` 글자 링크입니다.
 
-### SignupForm (~175줄)
-닉네임+이메일+비밀번호를 받는 회원가입. 이메일은 비밀번호 분실 시 돌려줄 길이며 **아직 인증하지 않습니다** — 그래서 화면도 "인증 메일을 보냈습니다" 같은 말을 하지 않습니다(하지 않은 일을 적으면 기다리는 사람이 생깁니다). 서버가 가입과 동시에 세션 쿠키를 발급하므로 재로그인이 없습니다. `localIssue()`가 서버 규칙(`signupInputSchema`)을 미러링해 즉시 피드백하되, 이메일은 **모양만** 봅니다 — 깐깐한 정규식은 실재하는 주소를 틀렸다고 합니다.
+### LoginForm (~167줄)
+`/login` 전체 화면. 아이디/비밀번호·회원가입·OAuth 세 경로가 합류합니다. `?next=`는 `safeNext()`로 정제(오픈 리다이렉트 방어), `?error=`는 OAuth 실패 코드를 한국어 메시지로 변환. 이미 로그인 상태면 리다이렉트하지 않고 "이미 로그인했어요" + 로그아웃 링크를 보여줍니다(계정 전환 의도 존중). 성공 시 `router.replace`로 뒤로가기에 폼이 남지 않게 합니다.
+- **화면**: 주 버튼 `로그인하기` 하나. 가입(`처음이라면 가입하기`)과 돌아가기(`로그인 없이 둘러보기`)는 그 아래 글자 링크. 예전의 설명 문단은 지웠습니다.
+- **접근성**: `<label>` 래핑, `autoComplete="username"/"current-password"`, Enter 제출. 오류 문단은 `role="alert"`.
+
+### SignupForm (~330줄)
+**4단계** 회원가입 — 아이디 → 이메일 → 비밀번호 → 약관 동의. 한 단계에 질문 하나, 주 버튼 하나(`이 아이디로 할게요` … `동의하고 가입하기`), 위에 `1/4` 단계 막대. 요청은 마지막 단계에서 한 번만 보내고, 서버가 앞 단계의 칸을 문제 삼으면(`409 {field: 'nickname'}` 등) 그 단계로 되돌아가 거기서 문구를 보여 줍니다. 소셜 가입 버튼은 첫 단계에만 둡니다. 서버가 가입과 동시에 세션 쿠키를 발급하므로 재로그인이 없습니다. 단계별 검사(`nicknameIssue` · `emailIssue` · `passwordIssue`)가 서버 규칙(`signupInputSchema`)을 같은 문구로 미러링하되, 이메일은 **모양만** 봅니다. 깐깐한 정규식은 실재하는 주소를 틀렸다고 합니다.
+- **접근성**: 단계가 바뀌면 새 칸에 `autoFocus`. 비밀번호 단계에 숨은 `username` 칸을 둬 비밀번호 관리자가 아이디와 짝지어 저장합니다.
 
 ### NicknameForm (~233줄)
-OAuth 최초 로그인 직후 1회 노출되는 표시명 결정 화면(`/welcome`). 소셜 로그인엔 이름을 정하는 단계가 없어 제공자 이름("홍길동2")이 게시글에 그대로 찍히던 문제의 해결책. 건너뛰면 `nickname_pending`이 유지되어 다음 로그인에 다시 묻습니다. 선택적으로 첫 비밀번호도 설정.
-- **상태 기계**: `loading → ask → done` 판별 유니온.
+OAuth 최초 로그인 직후 1회 노출되는 표시명 결정 화면(`/welcome`). 소셜 로그인엔 이름을 정하는 단계가 없어 제공자 이름("홍길동2")이 게시글에 그대로 찍히던 문제의 해결책. 건너뛰면 `nickname_pending`이 유지되어 다음 로그인에 다시 묻습니다. 묻는 것은 **닉네임 하나**입니다. 예전에 함께 있던 선택 비밀번호 칸은 내 정보(`/account`)로 넘겼습니다(API 는 여전히 받습니다).
+- **상태 기계**: `loading → ask → done(login | settled | offline)` 판별 유니온. 이미 정한 경우 `닉네임 바꾸러 가기` 링크로 /account 를 잇습니다.
 
-### AccountForm (~281줄)
-`/account` 프로필 편집. **4단계 상태 기계** `loading → anonymous | gate | edit`. 비밀번호가 있는 계정은 재입력 게이트(`POST /api/account/verify`)를 통과해야 편집 폼이 열리고, 검증된 비밀번호는 컴포넌트 상태로만 들고 있다가 `PUT /api/account`에 다시 실어 보냅니다 — 서버는 "검증됨" 플래그를 보관하지 않습니다(무상태).
+### AccountForm (~470줄)
+`/account` 내 정보. **상태 기계** `loading → anonymous | gate | open`, 들어온 뒤에는 **메뉴 → 한 가지 일**(`nickname` · `password` · `devices` · `leave`). 한 화면에 질문 하나와 주 버튼 하나만 두고, 끝나면 메뉴로 돌아와 결과를 한 줄로 알립니다(`닉네임을 바꿨어요`). 탈퇴는 메뉴 맨 아래 따로 떨어진 링크 → 결과를 적은 확인 화면(브라우저 확인 창은 겹쳐 띄우지 않음). 비밀번호가 있는 계정은 재입력 게이트(`POST /api/account/verify`)를 통과해야 메뉴가 열리고, 검증된 비밀번호는 컴포넌트 상태로만 들고 있다가 `PUT /api/account`에 다시 실어 보냅니다. 서버는 "검증됨" 플래그를 보관하지 않습니다(무상태). 비밀번호가 없는 소셜 계정에는 메뉴 맨 위에서 `비밀번호 정하기` 를 권합니다(예전처럼 강제하지 않음. 서버도 요구하지 않았습니다).
 
 ### OAuthButtons (~96줄, 서버 안전)
-Google·카카오·네이버 버튼 행. 의도적으로 `fetch`가 아닌 `<a href>` — 주소창이 제공자에게 넘어가는 것을 사용자가 봐야 하고, XHR로는 교차 출처 동의 화면을 열 수 없습니다. 키는 서버 전용이라 어떤 제공자가 설정됐는지 클라이언트는 모릅니다(미설정 시 `/login?error=unconfigured`로 복귀).
-- **접근성**: 브랜드 SVG `aria-hidden`, 이름은 인접 텍스트("Google 로그인")에서.
+Google·카카오·네이버 버튼 행. 일부러 `fetch`가 아닌 `<a href>`를 씁니다. 주소창이 제공자에게 넘어가는 것을 사용자가 봐야 하고, XHR로는 교차 출처 동의 화면을 열 수 없습니다. 키는 서버 전용이라 어떤 제공자가 설정됐는지 클라이언트는 모릅니다(미설정 시 `/login?error=unconfigured`로 복귀).
+- **접근성**: 브랜드 SVG `aria-hidden`, 이름은 인접 텍스트("Google로 로그인하기" · 가입 화면은 "Google로 시작하기")에서.
 
 ---
 
@@ -103,7 +108,7 @@ Naver SDK의 기본 `Marker` 대신 **커스텀 `OverlayView` 서브클래스**�
 ### ArcadeFinder (~1,236줄) — 애플리케이션 오케스트레이터
 홈 화면 전체를 소유: 3분할 레이아웃(사이드바/지도/디테일), 필터, 목록, 지도, 디테일 패널, 챗봇, GPS 기준점.
 
-- **2단 기준점**: `origin = follow && live.coord ? live.coord : fixedCenter`. 별도의 `anchor`는 원점이 **0.3km 이상** 움직였을 때만 전진하고, 페치는 `radius + 0.5km` 마진으로 받아 클라이언트가 다시 자릅니다. 순위/거리는 GPS 틱마다 클라이언트에서 재계산 — 네트워크는 조용합니다.
+- **2단 기준점**: `origin = follow && live.coord ? live.coord : fixedCenter`. 별도의 `anchor`는 원점이 **0.3km 이상** 움직였을 때만 전진하고, 페치는 `radius + 0.5km` 마진으로 받아 클라이언트가 다시 자릅니다. 순위/거리는 GPS 틱마다 클라이언트에서 재계산하므로 네트워크는 조용합니다.
 - **데이터 파이프라인**: `arcades → ranked(rankArcades) → inRadius → inViewport(지도 뷰포트, 검색 중엔 우회) → ordered(정렬→즐겨찾기 우선→선택 우선→30개 컷) → listed(10개/페이지)`. 지도는 `inRadius` 전체를 그림 — 목록과 지도가 갈리는 유일한 지점.
 - **검색 의미론**: 검색어가 있으면 전국 검색(반경·뷰포트 컷 해제). `isCityQuery`(…시)면 지점 줌 대신 지역 이동(`/api/places` → `jumpToPlace`).
 - **챗봇 브리지**: `runSearch(order, constraints)`가 새 가중치로 `rankArcades`를 동기 재실행(setState 커밋 전이므로), 언급된 오락실을 기준점 피벗+제외 처리, `SearchOutcome`을 말풍선용으로 반환.
@@ -182,7 +187,7 @@ Tiptap 편집기. `contenteditable` 수제 구현을 의도적으로 배제(선�
 ## 7. 서열표
 
 ### TierBoardView (~222줄)
-2열 서열표. `Selection {machineId, versionId, mode, level}`은 **요청일 뿐** — 렌더되는 조합은 `board.versionId/mode/level`에서 되읽습니다(단일 진실). 게임 전환 시 이전 모드/레벨이 존재하지 않을 수 있어(펌프 S 15 → 사볼 S 15) 서버가 가장 가까운 유효 조합을 고릅니다. 컨트롤은 `<select>` 넷(게임 · 버전 · 모드 · 레벨)이고, 버전은 `game.versions`가 비어 있지 않은 게임(EZ2DJ)에만·모드는 난이도 축이 아닌 게임에만 그려집니다 — 축이 없으면 선택기도 없습니다.
+2열 서열표. `Selection {machineId, versionId, mode, level}`은 **요청일 뿐** — 렌더되는 조합은 `board.versionId/mode/level`에서 되읽습니다(단일 진실). 게임 전환 시 이전 모드/레벨이 존재하지 않을 수 있어(펌프 S 15 → 사볼 S 15) 서버가 가장 가까운 유효 조합을 고릅니다. 컨트롤은 `<select>` 넷(게임 · 버전 · 모드 · 레벨)이고, 버전은 `game.versions`가 비어 있지 않은 게임(EZ2DJ)에만·모드는 난이도 축이 아닌 게임에만 그려집니다. 축이 없으면 선택기도 없습니다.
 - 보드 이름은 `modeLevelLabel()` 한 곳에서 만듭니다 — **모드 표기 + `Lv.N`**(`7 Street Lv.3`). 코드(`7ST`)는 주소와 DB 의 열쇠일 뿐 화면에 나오지 않고, 모드 축이 없는 게임은 `Lv.18` 만, 레벨을 모르는 칸은 `Lv.?` 입니다. 제목·푸터가 같은 함수를 씁니다. 레벨 `<select>`는 바로 옆 모드 선택기가 이미 모드를 말하므로 `Lv.N · N곡` 만 적습니다.
 - 칩 대괄호는 `diffMark()` 한 곳에서 정합니다: 난이도 축이 있으면 `chart.difficulty`(EZ2DJ `[HD]`), `modeIsDifficulty`면 `chart.mode`(사볼 `[MXM]`), 둘 다 없으면 안 붙임. 한 보드에 같은 곡이 두 번 실릴 수 있어(`Complex [NM]`/`[HD]` — Space 둘 다 10레벨) 이 표시가 없으면 구분이 안 됩니다.
 - 레벨은 `number | null` 이고 null 은 **난이도 미상 칸**입니다(화면 `?`, 주소 `level=unknown`). `Selection.level` 만 상태가 셋입니다 — 숫자 · `UNKNOWN_LEVEL` · null(서버가 고름). '고르지 않음' 과 '모름' 은 다른 뜻이라 합칠 수 없습니다.

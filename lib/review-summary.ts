@@ -1,23 +1,32 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import { EMOTICON_TOKEN_RE } from './community-types';
 import { getEmoticonsByIds } from './emoticons';
+// 모델 · 연결 실패 판단은 네 기능이 함께 씁니다. isTransportError: undici 는 TLS·DNS·연결 끊김을
+// 전부 `TypeError: fetch failed` 로 던지고, 재시작 직후 첫 호출이 이걸로 한 번 떨어지는 것을 봤습니다 (2026-09-17).
+import { geminiClient, geminiModel, geminiTimeout, GEMINI_TIMEOUT_MS, isTransportError } from './gemini';
 import type { Prisma } from './generated/prisma/client.ts';
 import { getPrismaClient, iso, num } from './prisma';
 import { listReviews } from './reviews';
 import {
+  limitImages,
   prepareReviewParts,
   REVIEW_SUMMARY_KEYS,
+  REVIEW_SUMMARY_MAX_REVIEWS,
   REVIEW_SUMMARY_MIN,
+  selectReviewsForSummary,
   type ReviewSummary,
   type ReviewSummaryView,
 } from './review-summary-types';
 import { read } from './uploads';
+import { logger } from './log';
+
+const log = logger('review-summary');
 
 /**
  * 오락실 **한 곳**의 리뷰를 세 줄로 요약해 arcade_review_summaries 에 저장합니다
  * (db/migrate-073-review-summaries.sql).
  *
- * 부르는 곳은 GET /api/arcades/:id/reviews/summary 하나입니다 — 상세를 여는 사람이
+ * 부르는 곳은 POST /api/arcades/:id/reviews/summary 하나입니다(GET 은 저장된 것만 읽음 · 2026-11-29) — 상세를 여는 사람이
  * 저장된 요약이 없거나 낡았을 때 한 번 만듭니다. 리뷰를 쓰거나 지우면 lib/reviews.ts
  * 가 저장된 줄을 지우므로, 다음 사람이 새로 만듭니다.
  *
@@ -27,16 +36,16 @@ import { read } from './uploads';
  * 리뷰는 이모티콘을 이름으로 바꿔 글에 끼웁니다 — 판단은 lib/review-summary-types.ts
  * prepareReviewParts 가 하고(순수 함수, 테스트 있음), 여기는 파일만 읽어 붙입니다.
  *
+ * ─── 한 요청의 분량에 상한이 있습니다 (2026-09-28) ──────────
+ * 최근 리뷰 60개 · 본문 15,000자 · 서로 다른 그림 4장까지만 보냅니다(lib/review-summary-types.ts).
+ * 상한이 없을 때 리뷰 300개(이모티콘만 40개)인 오락실의 요청이 27.8MB 였습니다 — 같은 그림을
+ * 리뷰마다 다시 붙였기 때문입니다. 저장하는 review_count 는 **전체** 수(낡음 판정용)이고, 실제로
+ * 읽은 수는 summary JSON 의 basedOn 에 함께 둡니다 — 화면이 "최근 후기 N개 기준" 이라고 밝힙니다.
+ *
  * ─── 숫자는 모델에 맡기지 않습니다 ────────────────────────
  * 별점 평균은 arcades.rating_avg(SQL)에서 읽습니다. 모델이 "평균 4.2" 라고 적으면
  * 그 값이 맞는지 아무도 모릅니다. 프롬프트에서도 숫자를 적지 말라고 합니다.
  */
-
-/**
- * 기종 추정(lib/machine-guess.ts)과 같은 모델입니다. 그쪽 상수를 가져오지 않는 이유는
- * 그 모듈이 검색 도구까지 끌고 오기 때문입니다 — 요약은 검색이 필요 없습니다.
- */
-const MODEL = 'gemini-3.7-flash';
 
 /**
  * inlineData 로 보낼 수 있는 그림 형식.
@@ -87,18 +96,6 @@ function withoutImages(parts: Part[]): { text: string }[] {
   return parts.map((p) => ('inlineData' in p ? { text: p.fallback } : p));
 }
 
-/**
- * 전송 단계 실패인가 — 모델이 거절한 것이 아니라 연결이 안 된 것.
- *
- * undici 는 TLS·DNS·연결 끊김을 전부 `TypeError: fetch failed` 로 던집니다. 재시작
- * 직후 첫 호출이 이걸로 한 번 떨어지고 바로 다음 호출은 되는 것을 봤습니다
- * (2026-09-17). 이런 것만 한 번 더 시도합니다 — 400·429 같은 API 응답은 다시 보내도
- * 같은 답이 오므로 재시도하지 않습니다.
- */
-function isTransportError(err: unknown): boolean {
-  return err instanceof TypeError && /fetch failed/i.test(err.message);
-}
-
 /** 모델이 준 값을 화면에 그대로 내보낼 수 있게 다듬습니다 — 빈 문자열은 null, 길면 자름 */
 function tidy(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -136,11 +133,14 @@ export async function lookupReviewSummary(arcadeId: number): Promise<SummaryLook
   if (!cached || !cached.summary) return { kind: 'missing', reviewCount, ratingAvg };
   if (cached.review_count !== reviewCount) return { kind: 'stale', reviewCount, ratingAvg };
 
+  // 저장된 JSON 에는 세 칸과 basedOn(읽은 수)이 같이 있습니다. 화면에는 세 칸만 summary 로 넘깁니다.
+  const stored = cached.summary as Record<string, unknown>;
   return {
     kind: 'ready',
     view: {
-      summary: cached.summary as unknown as ReviewSummary,
+      summary: Object.fromEntries(REVIEW_SUMMARY_KEYS.map(({ key }) => [key, stored[key] ?? null])) as unknown as ReviewSummary,
       reviewCount: cached.review_count,
+      basedOn: typeof stored.basedOn === 'number' ? stored.basedOn : null,
       ratingAvg,
       createdAt: iso(cached.created_at),
     },
@@ -150,18 +150,37 @@ export async function lookupReviewSummary(arcadeId: number): Promise<SummaryLook
 /**
  * 리뷰를 읽어 모델에 보내고, 받은 세 칸을 저장한 뒤 돌려줍니다.
  *
- * 동시에 두 사람이 열어 두 번 만들어질 수 있습니다. 막지 않습니다 — UPSERT 라 결과는
- * 같고, 그 비용은 모델 호출 한 번입니다. 잠금을 두면 첫 사람이 느릴 때 두 번째
- * 사람이 기다려야 하는데, 그쪽이 더 나쁜 경험입니다.
+ * 같은 오락실을 여럿이 동시에 열면 **진행 중인 한 번을 같이 기다립니다** (2026-11-25).
+ * 전에는 연 사람 수만큼 모델을 불렀습니다 — 결과는 UPSERT 라 같았지만 호출 값과 전체
+ * 하루 상한(200회)이 사람 수만큼 나갔습니다. 같이 기다리는 쪽은 자기 것을 새로 만드는
+ * 것보다 늦지 않으므로 잃는 것이 없습니다. 프로세스 하나 안에서만 묶입니다
+ * (운영은 INSTANCES=1).
  */
-export async function buildReviewSummary(arcadeId: number): Promise<ReviewSummaryView> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) throw new ReviewSummaryUnavailable('GEMINI_API_KEY 가 없어 요약할 수 없습니다');
+const building = new Map<number, Promise<ReviewSummaryView>>();
 
-  const reviews = await listReviews(arcadeId);
-  if (reviews.length < REVIEW_SUMMARY_MIN) {
-    throw new NotEnoughReviews(`리뷰가 ${REVIEW_SUMMARY_MIN}개 이상이어야 요약합니다`);
+export function buildReviewSummary(arcadeId: number): Promise<ReviewSummaryView> {
+  const running = building.get(arcadeId);
+  if (running) return running;
+  const job = buildReviewSummaryOnce(arcadeId).finally(() => building.delete(arcadeId));
+  building.set(arcadeId, job);
+  return job;
+}
+
+async function buildReviewSummaryOnce(arcadeId: number): Promise<ReviewSummaryView> {
+  const ai = geminiClient();
+  if (!ai) {
+    // 원인은 로그에, 화면에는 사람이 읽을 말만 (docs/DESIGN-GUIDE.md §6)
+    log.warn('GEMINI_API_KEY 가 없어 요약하지 않습니다');
+    throw new ReviewSummaryUnavailable('지금은 AI 요약을 만들 수 없어요');
   }
+
+  const prisma = await getPrismaClient();
+  const total = await prisma.arcade_reviews.count({ where: { arcade_id: arcadeId } });
+  if (total < REVIEW_SUMMARY_MIN) {
+    throw new NotEnoughReviews(`리뷰가 ${REVIEW_SUMMARY_MIN}개 모이면 요약해 드려요`);
+  }
+  // 최근 것부터 상한만큼 — 전부 읽어 오지 않습니다.
+  const reviews = selectReviewsForSummary(await listReviews(arcadeId, { limit: REVIEW_SUMMARY_MAX_REVIEWS }));
 
   // 본문에 박힌 이모티콘 id 를 모아 이름·파일을 한 번에 읽습니다 (지운 것도 — 옛 리뷰).
   const ids: number[] = [];
@@ -171,12 +190,19 @@ export async function buildReviewSummary(arcadeId: number): Promise<ReviewSummar
   const emoticons = await getEmoticonsByIds(ids);
   const names = new Map([...emoticons].map(([id, e]) => [id, e.name]));
 
-  const prepared = prepareReviewParts(
-    reviews.map((r) => ({ rating: r.rating, body: r.body })),
-    names,
+  // 같은 그림은 한 번만, 서로 다른 그림은 상한까지만 (limitImages).
+  const prepared = limitImages(
+    prepareReviewParts(
+      reviews.map((r) => ({ rating: r.rating, body: r.body })),
+      names,
+    ),
   );
 
-  const parts: Part[] = [{ text: `오락실 리뷰 ${reviews.length}개입니다. 최근 것부터입니다.` }];
+  const head =
+    reviews.length < total
+      ? `오락실 리뷰 ${total}개 중 최근 ${reviews.length}개입니다. 최근 것부터입니다.`
+      : `오락실 리뷰 ${reviews.length}개입니다. 최근 것부터입니다.`;
+  const parts: Part[] = [{ text: head }];
   for (const p of prepared) {
     if (p.kind === 'text') {
       parts.push({ text: p.text });
@@ -197,15 +223,19 @@ export async function buildReviewSummary(arcadeId: number): Promise<ReviewSummar
 
   const images = parts.filter((p) => 'inlineData' in p).length;
   // 본문은 남기지 않습니다 — 얼마나 큰 요청이었는지만 (운영에서 비용·실패를 볼 때 씁니다).
-  console.info(`[review-summary] arcade ${arcadeId}: 리뷰 ${reviews.length}개 · 그림 ${images}장 → ${MODEL}`);
+  const model = geminiModel();
+  log.info('리뷰 요약', { arcadeId, reviews: reviews.length, total, images, model });
 
-  const ai = new GoogleGenAI({ apiKey });
   const call = (body: Part[]) =>
     ai.models.generateContent({
-      model: MODEL,
+      model,
       // SDK 에는 우리 fallback 필드를 넘기지 않습니다 — 모르는 키를 거절할 수 있습니다.
       contents: [{ role: 'user', parts: body.map((p) => ('inlineData' in p ? { inlineData: p.inlineData } : p)) }],
       config: {
+        // 시도마다 새 신호 — 끊긴 연결을 다시 보낼 때 앞 시도의 남은 시간을 물려받지 않게 (R29)
+        abortSignal: geminiTimeout(GEMINI_TIMEOUT_MS.summary),
+        // 세 줄 요약이라 깊게 생각할 일이 아닙니다. 생각 토큰은 출력 값으로 매겨집니다.
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction: SYSTEM,
         responseMimeType: 'application/json',
         responseSchema: schema,
@@ -232,12 +262,12 @@ export async function buildReviewSummary(arcadeId: number): Promise<ReviewSummar
   for (let i = 0; i < attempts.length; i++) {
     try {
       res = await call(attempts[i].body);
-      if (i > 0) console.warn(`[review-summary] arcade ${arcadeId}: ${attempts[i].label} 로 성공`);
+      if (i > 0) log.warn('다른 경로로 성공', { arcadeId, via: attempts[i].label });
       break;
     } catch (err) {
       const last = i === attempts.length - 1;
       if (!isTransportError(err) || last) throw err;
-      console.warn(`[review-summary] arcade ${arcadeId}: ${attempts[i].label} 연결 실패 — ${attempts[i + 1].label} 로 다시`);
+      log.warn('연결 실패 — 다른 경로로 다시', { arcadeId, failed: attempts[i].label, next: attempts[i + 1].label });
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
@@ -248,21 +278,21 @@ export async function buildReviewSummary(arcadeId: number): Promise<ReviewSummar
     REVIEW_SUMMARY_KEYS.map(({ key }) => [key, tidy(parsed[key])]),
   ) as unknown as ReviewSummary;
 
-  const prisma = await getPrismaClient();
-  const summaryJson = summary as unknown as Prisma.InputJsonValue;
+  const summaryJson = { ...summary, basedOn: reviews.length } as unknown as Prisma.InputJsonValue;
   // 저장(UPSERT)과 평점 읽기를 한 트랜잭션 묶음으로 — 옛 SQL 은 RETURNING 안의 서브쿼리 하나였습니다.
   const [saved, arcade] = await prisma.$transaction([
     prisma.arcade_review_summaries.upsert({
       where: { arcade_id: arcadeId },
-      create: { arcade_id: arcadeId, review_count: reviews.length, summary: summaryJson, model: MODEL },
-      update: { review_count: reviews.length, summary: summaryJson, model: MODEL, created_at: new Date() },
+      create: { arcade_id: arcadeId, review_count: total, summary: summaryJson, model },
+      update: { review_count: total, summary: summaryJson, model, created_at: new Date() },
       select: { created_at: true },
     }),
     prisma.arcades.findUnique({ where: { id: arcadeId }, select: { rating_avg: true } }),
   ]);
   return {
     summary,
-    reviewCount: reviews.length,
+    reviewCount: total,
+    basedOn: reviews.length,
     ratingAvg: num(arcade?.rating_avg ?? null),
     createdAt: iso(saved.created_at),
   };

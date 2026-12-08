@@ -26,7 +26,13 @@ export const DEFAULT_MACHINE_ID = 1;
 // 화면(ChartDetailPanel)도 같은 규칙을 써야 하고, 그 파일은 DB 를 물지 않습니다.
 export { SPECIAL_CODE, UNDECIDED_CODE, UNIQUE_CODE } from './tier-types';
 
-export async function getSettings(machineId = DEFAULT_MACHINE_ID): Promise<TierSettings> {
+/*
+ * 설정 · 등급표는 마이그레이션만 넣고 고치는 기준 데이터라(lib/data-release.ts) 게임 목록과 같은
+ * 5분 캐시에 둡니다(2026-11-24). 그 전에는 서열표 한 번에 이 둘이 매번 DB 로 나가
+ * GET /api/tier 가 문장 3개(로그인 4개)였습니다 — 이제 채보 조회 1개(로그인은 세션 확인 +1).
+ * 기본값은 캐시 바깥에서 채웁니다 — listLevels 와 같은 이유(인자가 캐시 키).
+ */
+async function getSettingsUncached(machineId: number): Promise<TierSettings> {
   const prisma = await getPrismaClient();
   const r = await prisma.tier_settings.findUnique({ where: { machine_id: machineId } });
   if (!r) throw new Error(`tier_settings 에 machine_id=${machineId} 설정이 없습니다`);
@@ -44,7 +50,13 @@ export async function getSettings(machineId = DEFAULT_MACHINE_ID): Promise<TierS
   };
 }
 
-export async function getGrades(machineId = DEFAULT_MACHINE_ID): Promise<TierGrade[]> {
+const getSettingsCached = cacheReference(getSettingsUncached, 'tier-settings');
+
+export function getSettings(machineId = DEFAULT_MACHINE_ID): Promise<TierSettings> {
+  return getSettingsCached(machineId);
+}
+
+async function getGradesUncached(machineId: number): Promise<TierGrade[]> {
   const prisma = await getPrismaClient();
   const rows = await prisma.tier_grades.findMany({
     where: { machine_id: machineId },
@@ -57,6 +69,12 @@ export async function getGrades(machineId = DEFAULT_MACHINE_ID): Promise<TierGra
     anchor: num(r.anchor)!,
     sortOrder: r.sort_order,
   }));
+}
+
+const getGradesCached = cacheReference(getGradesUncached, 'tier-grades');
+
+export function getGrades(machineId = DEFAULT_MACHINE_ID): Promise<TierGrade[]> {
+  return getGradesCached(machineId);
 }
 
 /**
@@ -163,8 +181,28 @@ async function listLevelsUncached(
   const { modeIsDifficulty } = await getSettings(machineId);
   if (modeIsDifficulty) {
     const rows = await prisma.charts.groupBy({ by: ['level'], where, _count: { _all: true } });
+    // 소수 이름('18' · '18.1' …)이 한 레벨에 둘 이상이면 소수 필터 후보로 함께 내린다
+    const labelRows = await prisma.charts.groupBy({
+      by: ['level', 'level_label'],
+      where,
+      _count: { _all: true },
+    });
+    const labelsOf = new Map<number | null, { label: string; chartCount: number }[]>();
+    for (const r of labelRows) {
+      const key = num(r.level);
+      labelsOf.set(key, [...(labelsOf.get(key) ?? []), { label: r.level_label, chartCount: r._count._all }]);
+    }
     return rows
-      .map((r) => ({ mode: null, level: num(r.level), chartCount: r._count._all }))
+      .map((r) => {
+        const level = num(r.level);
+        const labels = (labelsOf.get(level) ?? []).sort((a, b) => Number(a.label) - Number(b.label));
+        return {
+          mode: null,
+          level,
+          chartCount: r._count._all,
+          ...(labels.length > 1 ? { labels } : {}),
+        };
+      })
       .sort((a, b) => compareLevel(a.level, b.level));
   }
 
@@ -239,6 +277,7 @@ function toSummary(r: ChartRow): ChartSummary {
     mode: r.mode ?? null,
     difficulty: r.difficulty ?? null,
     level: num(r.level),
+    levelLabel: r.level_label,
     voteCount: r.vote_count,
     avgVote: num(r.avg_vote),
     convergence: num(r.convergence),
@@ -259,9 +298,16 @@ export async function getTierBoard(params: {
   mode: string | null;
   /** null = 난이도 미상 채보들의 보드 (tier-types UNKNOWN_LEVEL) */
   level: number | null;
+  /**
+   * 소수 필터 — 그 레벨 안에서 이 이름('18.4')의 채보만 담는다. null = 거르지 않음.
+   * 공식이 18 과 18.4 를 다른 레벨로 보므로, 걸린 보드는 **걸러진 채보끼리** 줄을 세운다
+   * (등급 칸 · 곡 수 · 순서 모두). 각 채보의 등급은 자기 투표 평균이 정하므로 걸러도 바뀌지 않는다.
+   */
+  sub?: string | null;
   playerId: number | null;
 }): Promise<TierBoard> {
   const { machineId = DEFAULT_MACHINE_ID, versionId = null, mode, level, playerId } = params;
+  const sub = params.sub ?? null;
 
   const [settings, grades, game, rows] = await Promise.all([
     getSettings(machineId),
@@ -271,7 +317,7 @@ export async function getTierBoard(params: {
     // "미상만" 이라는 뜻이라 levelUnknown 으로 따로 넘긴다 (SQL 주석 참고).
     fetchCharts({ playerId, machineId, mode, level, levelUnknown: level === null, versionId }),
   ]);
-  const charts = rows.map(toSummary);
+  const charts = rows.map(toSummary).filter((c) => sub === null || c.levelLabel === sub);
 
   // 등급별로 묶는다. 빈 등급도 자리를 유지해야 서열 구조가 보인다.
   const byCode = new Map<string, ChartSummary[]>();
@@ -314,6 +360,7 @@ export async function getTierBoard(params: {
     // 난이도 축인 게임은 보드가 한 난이도의 것이 아니므로 라벨도 없다.
     modeLabel: mode === null ? null : modeLabelOf(game, mode),
     level,
+    sub,
     groups,
     totalCharts: charts.length,
   };
@@ -414,7 +461,7 @@ export async function setSpecial(
 
 export class NotClearedError extends Error {
   constructor() {
-    super('이 채보를 클리어한 기록이 있어야 투표할 수 있습니다');
+    super('클리어했다고 표시하면 투표할 수 있어요');
   }
 }
 

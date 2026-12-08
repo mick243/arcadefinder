@@ -4,13 +4,21 @@ import dynamic from 'next/dynamic';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { SearchOutcome } from '@/lib/chat-types';
-import { distanceKm, formatDistance, inBox, type LatLngBox } from '@/lib/geo';
+import {
+  distanceKm,
+  FETCH_MARGIN_KM,
+  formatDistance,
+  inBox,
+  RADIUS_OPTIONS_KM,
+  type LatLngBox,
+} from '@/lib/geo';
 import {
   DEFAULT_WEIGHTS,
   SIDEBAR_MAX_ITEMS,
   SIDEBAR_PAGE_SIZE,
   favoritesFirst,
   isCompleteOrder,
+  missingFactors,
   pageOfArcade,
   pageSlice,
   rankArcades,
@@ -22,16 +30,36 @@ import {
   type PriorityOrder,
   type ScoredArcade,
 } from '@/lib/recommend';
-import { extractConstraints, type ChatConstraints } from '@/lib/query-constraints';
-import { isCityQuery, isPlaceQuery, type Place } from '@/lib/place-search';
+import {
+  extractConstraints,
+  type ChatConstraints,
+  type MentionedPlace,
+} from '@/lib/query-constraints';
+import { isPlaceQuery, type Place } from '@/lib/place-search';
+import { detectBaseHint } from '@/lib/chat-intent';
+import {
+  boxCenter,
+  boxOf,
+  chooseSearchAction,
+  favoritesPool,
+  pickNamedMatch,
+  readSearch,
+} from '@/lib/finder-search';
+import { provinceOf } from '@/lib/region-cluster';
 import type { Arcade, Machine } from '@/lib/types';
 import { useFavorites } from '@/lib/use-favorites';
 import { useIsAdmin } from '@/lib/use-session';
 import { useLiveLocation } from '@/lib/use-live-location';
 import { usePriorityOrder } from '@/lib/use-priority';
-import { useSidebarOpen } from '@/lib/use-sidebar';
+import { useSearchEnter } from '@/lib/use-search-enter';
+import {
+  savedCoord,
+  savedNumber,
+  savedString,
+  useSessionSnapshot,
+} from '@/lib/use-session-snapshot';
 import ScrollStrip from './ScrollStrip';
-import MapPane, { type Coord } from './MapPane';
+import MapPane, { type Coord, type MapView } from './MapPane';
 import ArcadeList from './ArcadeList';
 import Pagination from './Pagination';
 import ArcadeForm from './ArcadeForm';
@@ -44,7 +72,10 @@ import { useIsMapFolded, useIsStacked } from '@/lib/use-stacked';
 // 계측 패널은 `/?perf=1` 에서만 쓰는 개발용이라 주 번들에서 떼어 둔다.
 const MapPerfPanel = dynamic(() => import('./MapPerfPanel'), { ssr: false });
 
-const RADIUS_OPTIONS = [1, 3, 5, 10, 30];
+const RADIUS_OPTIONS: readonly number[] = RADIUS_OPTIONS_KM;
+
+/** 처음 열었을 때 · 위치 추적을 다시 켤 때의 반경(km) — 1~5km 의 가운데 (2026-11-24 사용자 결정 · 옛 5km) */
+const DEFAULT_RADIUS_KM = 3;
 
 /**
  * "반경 전체" — 기준점은 있지만 반경으로 자르지 않는 상태.
@@ -52,7 +83,7 @@ const RADIUS_OPTIONS = [1, 3, 5, 10, 30];
  * 지역 검색으로 이동한 직후의 기본값입니다. 이동하자마자 5km 로 잘라 버리면
  * "그 동네에 뭐가 있나" 를 보러 온 사람이 원 밖을 볼 수 없습니다 — 목록은
  * 어차피 지도 화면으로 좁혀지므로(inViewport) 반경 없이도 주변만 보입니다.
- * 좁히고 싶을 때만 위의 옵션에서 고릅니다.
+ * 좁히고 싶을 때만 지도 위 반경 칩에서 고릅니다.
  */
 const RADIUS_NONE = 0;
 
@@ -69,6 +100,13 @@ const SCORE_RADIUS_FALLBACK_KM = 5;
 const SPOT_ZOOM = 18;
 
 /**
+ * 시·도 이름으로 엔터를 눌렀을 때의 줌 (submitSearch).
+ * 도는 200km 남짓이라 8 이면 한 화면에 들고, 서울 · 광역시 · 세종은 도시 하나라 11 이면 구 단위가 보인다.
+ */
+const PROVINCE_ZOOM = 8;
+const METRO_ZOOM = 11;
+
+/**
  * 기준점이 이만큼 움직였을 때만 목록을 다시 받아옵니다 (km).
  *
  * GPS 는 걸어가는 동안 몇 초에 한 번씩 좌표를 줍니다. 그때마다 조회하면
@@ -78,15 +116,14 @@ const SPOT_ZOOM = 18;
  */
 const REFETCH_MOVE_KM = 0.3;
 
-/**
- * 조회 반경에 더해 두는 여유(km). REFETCH_MOVE_KM 보다 커야 합니다.
+/*
+ * 조회 반경에 더해 두는 여유(FETCH_MARGIN_KM · lib/geo.ts) — REFETCH_MOVE_KM 보다 커야 합니다.
  *
  * 조회는 마지막 기준점(anchor) 기준인데 내 위치는 그 뒤로 최대
  * REFETCH_MOVE_KM 만큼 더 움직여 있을 수 있습니다. 여유 없이 딱 맞춰
  * 조회하면 내 쪽으로 걸어가는 동안 반경 안에 들어온 오락실이 다음 조회
  * 전까지 목록에 안 뜹니다. 넓게 받아 두고 화면에서 실제 거리로 자릅니다.
  */
-const FETCH_MARGIN_KM = 0.5;
 
 /** 지도 마커에 순위 뱃지를 다는 상위 N — 그 아래는 뱃지가 서로 구분이 안 됩니다 */
 const MAP_RANK_TOP = 3;
@@ -100,6 +137,70 @@ const MAP_RANK_TOP = 3;
  * 내일 다시 켰을 때까지 따라오면 오히려 이상합니다.
  */
 const SELECTED_STORE_KEY = 'arcade-finder:selected';
+
+/**
+ * 새로고침해도 돌아오는 화면 상태 — 검색어 · 기종 · 반경 · 위치 추적 · 기준점 · 정렬 · 목록 펼침
+ * (lib/use-session-snapshot.ts). 선택한 오락실은 위 SELECTED_STORE_KEY 가 따로 맡는다.
+ * 목록 페이지는 남기지 않는다 — 목록이 "지도에 보이는 곳" 이라 지도가 다시 그려지고 GPS 가
+ * 들어오는 동안 1페이지로 돌아가는 규칙(아래 setPage(1) effect)과 부딪힌다.
+ */
+const VIEW_STORE_KEY = 'arcade-finder:view';
+
+/** 새로고침 전에 보던 지도의 가운데 · 줌. 지도가 멈출 때마다 적는다 (state 를 거치지 않는다) */
+const MAP_VIEW_STORE_KEY = 'arcade-finder:map';
+
+/** sessionStorage 에 남은 선택 (SELECTED_STORE_KEY) — 없거나 깨졌으면 null */
+function storedSelectedId(): number | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SELECTED_STORE_KEY) ?? 'null') as {
+      id?: unknown;
+    } | null;
+    return typeof saved?.id === 'number' && Number.isInteger(saved.id) ? saved.id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 이 화면으로 **돌아온** 것인가(새로고침 · 다른 탭에 다녀옴), 딥링크로 **다른 오락실을 보러** 왔나.
+ *
+ * 실시간 피드의 `/finder?arcade=3` 처럼 남아 있는 선택과 다른 오락실로 들어왔으면 새로 온 것이다 —
+ * 그때 옛 필터를 되살리면 그 오락실이 걸러져 지도가 찾아가지 못할 수 있다. 상세를 연 채 새로고침하면
+ * 주소에 남은 `?arcade=` 가 남아 있는 선택과 같으므로 돌아온 것으로 본다.
+ */
+function isReturnVisit(initialArcadeId: number | null): boolean {
+  return initialArcadeId === null || storedSelectedId() === initialArcadeId;
+}
+
+/**
+ * 새로고침 전에 보던 지도 화면. 지도는 서버에서 그리지 않으므로(MapPane 의 ssr:false) 첫 렌더에서
+ * 바로 읽어도 hydration 과 어긋나지 않는다 — 그래야 지도를 만드는 순간 이미 손에 있다.
+ */
+function readStoredMapView(initialArcadeId: number | null): MapView | null {
+  if (typeof window === 'undefined' || !isReturnVisit(initialArcadeId)) return null;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(MAP_VIEW_STORE_KEY) ?? 'null') as {
+      zoom?: unknown;
+    } | null;
+    const at = savedCoord(saved);
+    const zoom = savedNumber(saved?.zoom);
+    if (!at || zoom === undefined) return null;
+    return { ...at, zoom, selectedId: storedSelectedId() };
+  } catch {
+    return null;
+  }
+}
+
+/** 연결이 끊겨 fetch 자체가 못 나간 경우의 고정 문구 (docs/DESIGN-GUIDE.md §4) */
+const NETWORK_ERROR = '연결이 잠깐 끊겼어요. 다시 시도해 주세요';
+
+/**
+ * 지역·지점으로 이동한 뒤 한 줄. 거리를 거는 곳은 지도 왼쪽 아래 거리 칩 하나다
+ * (사이드바의 거리 선택 줄은 2026-10-01 에 걷어 냈다 — 아래 filters 주석).
+ */
+function aroundNotice(name: string): string {
+  return `'${name}' 주변을 보고 있어요. 거리를 정하려면 지도 왼쪽 아래 칩을 눌러 주세요`;
+}
 
 type Mode = { kind: 'list' } | { kind: 'create' } | { kind: 'edit'; arcade: Arcade };
 
@@ -123,6 +224,19 @@ export default function ArcadeFinder() {
   const initialArcadeId = Number(searchParams.get('arcade')) || null;
   /** `/?perf=1` — 지도 성능 계측 패널. 개발용이라 주소로만 켜진다 */
   const showPerf = searchParams.get('perf') === '1';
+
+  /** 새로고침 전에 보던 지도 화면 — 지도를 처음 만들 때만 쓴다 (readStoredMapView 주석) */
+  const [initialMapView] = useState(() => readStoredMapView(initialArcadeId));
+  const saveMapView = useCallback((view: MapView) => {
+    try {
+      sessionStorage.setItem(
+        MAP_VIEW_STORE_KEY,
+        JSON.stringify({ lat: view.lat, lng: view.lng, zoom: view.zoom }),
+      );
+    } catch {
+      // 저장이 막혀도 지도 동작에는 지장이 없다
+    }
+  }, []);
 
   /**
    * 오락실 레코드(이름·주소·좌표·보유 기종)를 고치는 건 관리자만이다.
@@ -153,8 +267,26 @@ export default function ArcadeFinder() {
   // 필터
   const [q, setQ] = useState('');
   const [debouncedQ, setDebouncedQ] = useState('');
+  /**
+   * Enter 로 **해석한** 검색어 (lib/finder-search.ts). 검색칸에는 친 말이 그대로 남지만,
+   * 그 말이 칸에 남아 있는 동안 서버에 보내는 이름 · 주소 검색어는 textQ 다 —
+   * '홍대 사볼' 은 사볼 칩 + 홍대 주변(textQ 없음)으로, '부천 사볼' 은 사볼 칩 + '부천' 으로 찾는다.
+   * 칸의 글자를 고치면(q 가 raw 와 달라지면) 해석은 저절로 풀리고 입력대로 찾는다.
+   */
+  const [interp, setInterp] = useState<{
+    raw: string;
+    textQ: string | null;
+    /** 지명으로 옮겨 왔으면 사용자가 친 그 말 — 목록 머리글에 "'○○' 주변" 으로 쓴다 */
+    placeLabel: string | null;
+  } | null>(null);
+  const interpActive = interp !== null && q.trim() === interp.raw;
+  /** 서버에 보내는 이름 · 주소 검색어. 해석이 살아 있으면 그쪽, 아니면 친 그대로 */
+  const searchText = interpActive ? (interp.textQ ?? '') : debouncedQ.trim();
+  /** '★ 즐겨찾기' 칩 — 담은 곳만, 지도 범위와 상관없이 (F-20) */
+  const [favOnlyRaw, setFavOnly] = useState(false);
+  const favOnly = favOnlyRaw && favorites.canFavorite;
   const [machineIds, setMachineIds] = useState<number[]>([]);
-  const [radiusKm, setRadiusKm] = useState<number>(5);
+  const [radiusKm, setRadiusKm] = useState<number>(DEFAULT_RADIUS_KM);
 
   // ── 기준점 ────────────────────────────────────────────────
   // 두 갈래다. GPS 추적 중이면 실시간 좌표가, 아니면 마지막으로 붙잡아 둔
@@ -163,6 +295,16 @@ export default function ArcadeFinder() {
   const [follow, setFollow] = useState(false);
   const [fixedCenter, setFixedCenter] = useState<Coord | null>(null);
   const origin: Coord | null = follow && live.coord ? live.coord : fixedCenter;
+  /*
+    챗봇이 자유 질문을 보낼 때 읽어 가는 기준점 ("내 근처 사볼" — lib/chat-tools.ts).
+    값이 아니라 **읽는 함수**로 넘긴다. 추적 중에는 GPS 가 올 때마다 origin 이 바뀌는데,
+    값으로 넘기면 그때마다 챗봇 등록(useRegisterChatSearch)이 새로 돈다.
+  */
+  const originRef = useRef<Coord | null>(origin);
+  useEffect(() => {
+    originRef.current = origin;
+  }, [origin]);
+  const getOrigin = useCallback(() => originRef.current, []);
 
   /**
    * 서버에 보낸 기준점. origin 이 REFETCH_MOVE_KM 이상 움직였을 때만 갱신되고,
@@ -285,7 +427,18 @@ export default function ArcadeFinder() {
     return `${window.location.pathname}${qs ? `?${qs}` : ''}`;
   };
 
+  /**
+   * 상세를 연 곳(목록 줄 제목 단추 등). 닫으면 초점을 여기로 돌려준다 (C-3 — 패널 안의 Esc ·
+   * 초점은 ArcadeDetailPanel 이, 닫힌 뒤 돌아갈 자리는 여기가 맡는다). 지도 마커는 초점을 받지
+   * 않으므로 그때는 null 이고, 닫을 때 선택한 줄로 대신 돌아간다.
+   */
+  const openerRef = useRef<HTMLElement | null>(null);
+
   const openDetail = useCallback((id: number) => {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active instanceof HTMLElement && active !== document.body && !active.closest('.detail-pane')) {
+      openerRef.current = active;
+    }
     setSelectedId(id);
     setDetailOpen(true);
     if (pushedRef.current) {
@@ -314,6 +467,25 @@ export default function ArcadeFinder() {
     }
   }, []);
 
+  // 상세가 닫힌 직후 — 초점이 사라진 패널과 함께 body 로 떨어졌으면 연 곳으로 돌려준다.
+  // 다른 칸(검색칸 등)에 가 있으면 건드리지 않는다: 그건 사용자가 옮긴 초점이다.
+  const wasOpenRef = useRef(detailOpen);
+  useEffect(() => {
+    const was = wasOpenRef.current;
+    wasOpenRef.current = detailOpen;
+    if (!was || detailOpen) return;
+    const opener = openerRef.current;
+    openerRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && !active.closest('.detail-pane')) return;
+    const target =
+      (opener?.isConnected ? opener : null) ??
+      (selectedId !== null
+        ? document.querySelector<HTMLElement>(`#arcade-sidebar [data-arcade-id="${selectedId}"]`)
+        : null);
+    target?.focus({ preventScroll: true });
+  }, [detailOpen, selectedId]);
+
   useEffect(() => {
     const onPop = () => {
       const id = Number(new URLSearchParams(window.location.search).get('arcade')) || null;
@@ -331,17 +503,34 @@ export default function ArcadeFinder() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  // 목록을 접었는지. 접으면 지도가 화면을 다 쓴다 (CSS: .layout.sidebar-off)
-  const { open: sidebarOpen, toggle: toggleSidebar, setOpen: setSidebarOpen } = useSidebarOpen();
+  /**
+   * 목록(검색칸 · 게임 칩 · 목록)이 펼쳐져 있는지. 접으면 지도가 화면을 다 쓴다 (CSS: .layout.sidebar-off)
+   *
+   * **처음엔 펼쳐 둔다** (2026-11-20 사용성 시험 F-1). 접힌 채로 시작하던 때(lib/use-sidebar.ts)는
+   * 검색창 · 게임 칩 · 목록이 글자 없는 작은 손잡이 뒤에 숨어 처음 온 사람 대부분이 찾지 못했다.
+   * 데스크톱은 왼쪽 칸 전부, 휴대폰은 위쪽 절반이 목록이고 아래 절반이 지도다.
+   * SSR 과 첫 렌더가 같아야 하므로 상수로 시작하고, 새로고침이면 아래 되살리기가 덮는다.
+   */
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  /** 손잡이로 펼치면 검색칸으로 초점을 보낸다 — 값이 바뀔 때마다 한 번 (아래 effect) */
+  const [focusSearchNonce, setFocusSearchNonce] = useState(0);
+  const toggleSidebar = useCallback(() => {
+    if (!sidebarOpen) setFocusSearchNonce((n) => n + 1);
+    setSidebarOpen(!sidebarOpen);
+  }, [sidebarOpen]);
   const [picking, setPicking] = useState(false);
   const [pickedCoord, setPickedCoord] = useState<Coord | null>(null);
 
   // ── 기종 마스터 (1회) ──────────────────────────────────────
+  // 받았는지는 따로 든다 — 실패해도 빈 배열이라 machines.length 로는 "아직" 과 "없음" 을
+  // 가를 수 없고, 챗봇은 받은 뒤에야 문장의 기종을 알아볼 수 있다 (chatSearch.ready).
+  const [machinesLoaded, setMachinesLoaded] = useState(false);
   useEffect(() => {
     fetch('/api/machines')
       .then((r) => r.json())
       .then((d) => setMachines(d.machines as Machine[]))
-      .catch(() => setMachines([]));
+      .catch(() => setMachines([]))
+      .finally(() => setMachinesLoaded(true));
   }, []);
 
   // ── 검색어 디바운스 ────────────────────────────────────────
@@ -358,6 +547,12 @@ export default function ArcadeFinder() {
    * 붙잡아 둡니다. 화면 목록이 아니라 이름 대조에만 쓰므로 갱신도 필요 없습니다.
    */
   const fullListRef = useRef<Arcade[] | null>(null);
+  /** 위 전체 목록의 state 판 — 즐겨찾기 모아 보기(F-20)가 그려야 해서 렌더를 부른다 */
+  const [fullList, setFullList] = useState<Arcade[] | null>(null);
+  const keepFullList = useCallback((list: Arcade[]) => {
+    fullListRef.current = list;
+    setFullList(list);
+  }, []);
 
   // ── 목록 조회 ──────────────────────────────────────────────
   const reqSeq = useRef(0);
@@ -366,8 +561,8 @@ export default function ArcadeFinder() {
     setLoading(true);
 
     const params = new URLSearchParams();
-    const searching = debouncedQ.trim() !== '';
-    if (searching) params.set('q', debouncedQ.trim());
+    const searching = searchText !== '';
+    if (searching) params.set('q', searchText);
     if (machineIds.length) params.set('machines', machineIds.join(','));
     // 검색어가 있으면 반경을 보내지 않는다 — 이름·주소 검색은 **전국**이다.
     // 반경으로 자르면 "화면 밖에 있는 그 오락실" 을 찾으려는 검색이 항상
@@ -383,27 +578,58 @@ export default function ArcadeFinder() {
     try {
       const res = await fetch(`/api/arcades?${params}`);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error ?? `오락실 목록을 불러오지 못했습니다 (${res.status})`);
+      // 상태 코드(503 등)는 사람에게 할 일을 말해 주지 않으므로 문구에 붙이지 않는다
+      if (!res.ok) throw new Error(data.error ?? '오락실 목록을 불러오지 못했어요. 다시 시도해 주세요');
       // 늦게 도착한 이전 요청이 최신 결과를 덮어쓰지 않도록.
+      // 필터 없는 조회는 늦게 왔어도 전체 목록으로는 맞다 — 첫 조회 직후 내 위치가 잡혀
+      // 다음 조회가 앞질러도(F-2 자동 위치) 사전을 잃지 않게 순번 검사 밖에서 붙잡는다.
+      if (!searchText && !machineIds.length && !anchor) {
+        keepFullList((data.arcades as Arcade[]) ?? []);
+      }
       if (seq === reqSeq.current) {
         setArcades((data.arcades as Arcade[]) ?? []);
         setListError(null);
-        if (!debouncedQ.trim() && !machineIds.length && !anchor) {
-          fullListRef.current = (data.arcades as Arcade[]) ?? [];
-        }
       }
     } catch (e) {
       if (seq === reqSeq.current) {
-        setListError(e instanceof Error ? e.message : '오락실 목록을 불러오지 못했습니다');
+        // fetch 가 못 나가면 TypeError('Failed to fetch') 다 — 영어 원문을 그대로 띄우지 않는다
+        setListError(
+          e instanceof TypeError
+            ? NETWORK_ERROR
+            : e instanceof Error
+              ? e.message
+              : '오락실 목록을 불러오지 못했어요. 다시 시도해 주세요',
+        );
       }
     } finally {
       if (seq === reqSeq.current) setLoading(false);
     }
-  }, [debouncedQ, machineIds, anchor, radiusKm]);
+  }, [searchText, machineIds, anchor, radiusKm, keepFullList]);
 
   useEffect(() => {
     void fetchArcades();
   }, [fetchArcades]);
+
+  // 즐겨찾기 모아 보기를 켰는데 전체 목록이 아직 없으면(처음부터 위치 · 검색으로 좁혀 받은 경우) 한 번 받는다
+  // 실패하면 칩을 다시 켤 때 한 번 더 받는다 (계속 다시 부르지 않게 켤 때마다 한 번)
+  const [fullListBusy, setFullListBusy] = useState(false);
+  const fullListAsked = useRef(false);
+  useEffect(() => {
+    if (!favOnly) {
+      fullListAsked.current = false;
+      return;
+    }
+    if (fullList !== null || fullListAsked.current) return;
+    fullListAsked.current = true;
+    setFullListBusy(true);
+    fetch('/api/arcades')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.arcades) keepFullList(d.arcades as Arcade[]);
+      })
+      .catch(() => {})
+      .finally(() => setFullListBusy(false));
+  }, [favOnly, fullList, keepFullList]);
 
   /**
    * 챗봇 탐색에서 뺀 오락실 ("짱오락실에 대기가 많은데…" 의 그곳).
@@ -425,20 +651,38 @@ export default function ArcadeFinder() {
   // 정규화 기준) — 자르는 값과 눈금을 분리해 눈금만 남긴다.
   const scoreRadiusKm = radiusKm > 0 ? radiusKm : SCORE_RADIUS_FALLBACK_KM;
 
+  /**
+   * 즐겨찾기 모아 보기의 후보 — 담은 곳 전부(켜 둔 게임으로만 좁힌다). 전체 목록에 최근 조회의
+   * 값(제보 반영)을 덮어 쓴다. 지도 범위 · 거리 · 검색어와는 상관없다.
+   */
+  const favPool = useMemo(
+    () =>
+      favOnly
+        ? favoritesPool(mergeById(fullList ?? [], arcades), favorites.ids, machineIds)
+        : [],
+    [favOnly, fullList, arcades, favorites.ids, machineIds],
+  );
+
   const ranked = useMemo(
     () =>
       rankArcades({
-        arcades: excludedId === null ? arcades : arcades.filter((a) => a.id !== excludedId),
+        arcades: favOnly
+          ? favPool
+          : excludedId === null
+            ? arcades
+            : arcades.filter((a) => a.id !== excludedId),
         origin,
         machineIds,
         weights,
         radiusKm: scoreRadiusKm,
       }),
-    [arcades, excludedId, origin, machineIds, weights, scoreRadiusKm],
+    [favOnly, favPool, arcades, excludedId, origin, machineIds, weights, scoreRadiusKm],
   );
 
   /** 이름·주소 검색 중인지 — 켜져 있는 동안 반경·화면 컷을 둘 다 우회한다 */
-  const searching = debouncedQ.trim() !== '';
+  const searching = searchText !== '';
+  /** 반경 · 지도 범위로 자르지 않는 상태 — 이름 · 주소 검색 중이거나 즐겨찾기 모아 보기 */
+  const unbounded = searching || favOnly;
 
   /**
    * 반경 안에 있는 전부. 지도가 그리는 대상이고, 개수 표시의 분모다.
@@ -448,8 +692,8 @@ export default function ArcadeFinder() {
    * 여기서 반경으로 자르면 서버가 준 결과를 화면이 도로 버리는 셈이다.
    */
   const inRadius = useMemo(
-    () => (searching ? ranked : withinRadius(ranked, origin, radiusKm)),
-    [ranked, origin, radiusKm, searching],
+    () => (unbounded ? ranked : withinRadius(ranked, origin, radiusKm)),
+    [ranked, origin, radiusKm, unbounded],
   );
 
   /**
@@ -465,7 +709,7 @@ export default function ArcadeFinder() {
    */
   const inViewport = useMemo(
     () =>
-      mapViewport && !searching
+      mapViewport && !unbounded
         ? // 선택한 곳은 화면 밖이어도 남긴다 — 지도도 그 핀만은 늘 그린다
           // (NaverMap 의 inView). 목록에서 사라지면 지금 열어 둔 상세가 어느
           // 줄인지 짚을 수 없다.
@@ -475,7 +719,7 @@ export default function ArcadeFinder() {
           // 그리로 간다 (handleListSelect → 센터링).
           inRadius.filter((s) => s.arcade.id === selectedId || inBox(mapViewport, s.arcade))
         : inRadius,
-    [inRadius, mapViewport, selectedId, searching],
+    [inRadius, mapViewport, selectedId, unbounded],
   );
 
   /**
@@ -523,7 +767,7 @@ export default function ArcadeFinder() {
   //  1페이지로 튀면 목록을 훑을 수 없다. 넘친 페이지는 아래에서 당겨 준다)
   useEffect(() => {
     setPage(1);
-  }, [debouncedQ, machineIds, radiusKm, anchor, sort]);
+  }, [searchText, machineIds, radiusKm, anchor, sort, favOnly]);
 
   // 결과가 줄어 페이지 수가 지금 페이지보다 적어지면 마지막 페이지로 당긴다.
   // (반경 안 목록은 GPS 가 움직이는 동안에도 줄어든다 — 페이지네이션이 사라진
@@ -607,52 +851,98 @@ export default function ArcadeFinder() {
    * 고른 순서로 답하려면 지금 계산한 값이어야 한다.
    */
   const runSearch = useCallback(
-    (next: PriorityOrder, constraints: ChatConstraints | null): SearchOutcome => {
+    (
+      next: PriorityOrder,
+      constraints: ChatConstraints | null,
+      options: { clearConditions?: boolean } = {},
+    ): SearchOutcome => {
       setOrder(next);
       setSort('score');
+      // 도우미 결과는 목록에서 이어 본다 — 접혀 있으면 결과가 지도 숫자로만 남는다 (F-1)
+      setSidebarOpen(true);
+      setFavOnly(false);
+      const clear = options.clearConditions === true;
 
       // 문장에 언급된 오락실 = 사용자가 지금 있는 곳. 기준점으로 삼고
       // 결과에서는 뺀다 — "여기 대기가 많은데 가까운 데" 의 답에 여기가
       // 나오면(거리 0으로 1위가 된다) 질문을 안 읽은 답이 된다.
       const pivot = constraints?.arcade ?? null;
-      const searchOrigin: Coord | null = pivot ? { lat: pivot.lat, lng: pivot.lng } : origin;
-      if (pivot) {
+      // 문장에 적힌 지역("홍대 사볼" 의 홍대)도 기준점이다 — 다만 빼지는 않는다.
+      // 오락실을 짚었으면 그쪽이 더 구체적이라 이긴다.
+      const place = pivot ? null : (constraints?.place ?? null);
+      const jump = pivot ?? place;
+      const searchOrigin: Coord | null = jump ? { lat: jump.lat, lng: jump.lng } : origin;
+      if (jump) {
         // 기존 기준점 기계를 그대로 탄다 — GPS 추적을 끄고 그 좌표에 서
         // 있는 셈으로 만들면, 재조회·거리 계산·지도 이동이 전부 따라온다.
         setFollow(false);
-        setFixedCenter({ lat: pivot.lat, lng: pivot.lng });
+        setFixedCenter({ lat: jump.lat, lng: jump.lng });
         // 이전 검색어는 이전 장소의 것이다. 남겨 두면 새 기준점 주변을
         // 옛 검색어로 거른 목록이 된다.
         setQ('');
       }
+      if (place) {
+        setPlaceNotice(aroundNotice(place.name));
+      }
       setExcludedId(pivot ? pivot.id : null);
+
+      // 지역을 말했으면 반경 전체 — 검색창의 지역 이동(submitSearch)과 같은 규칙이다.
+      // 다른 동네를 물었는데 예전 기준점의 반경 5km 를 그대로 걸면 엉뚱하게 0곳이 된다.
+      // '조건 풀고 다시 찾기' 도 반경을 푼다.
+      const searchRadiusKm = place || clear ? RADIUS_NONE : radiusKm;
+      if (searchRadiusKm !== radiusKm) setRadiusKm(searchRadiusKm);
 
       // 문장에 기종이 있으면 그쪽이 이번 탐색의 필터다. 사이드바 칩도 맞춰
       // 바꾼다 — 목록·지도가 곧 그 필터로 다시 조회되므로 화면과 말이 같아진다.
+      // 조건을 풀어 달라고 했으면 문장에 없는 기종(목록에서 켜 둔 칩)은 끈다.
       const searchMachineIds = constraints?.machineIds.length
         ? constraints.machineIds
-        : machineIds;
-      if (constraints?.machineIds.length) setMachineIds(constraints.machineIds);
+        : clear
+          ? []
+          : machineIds;
+      if (constraints?.machineIds.length || clear) setMachineIds(searchMachineIds);
 
       // 재조회는 다음 렌더에나 나가므로 이 스냅샷은 손에 있는 목록으로 만든다.
       // 기종 필터는 여기서 직접 건다 — arcades 는 아직 옛 필터의 결과다.
-      const pool = arcades.filter(
+      //
+      // 그런데 arcades 는 **옛 기종 필터로 이미 걸러진** 목록이라, 사볼로 좁혀 둔 뒤
+      // "펌프 있는 곳" 을 물으면 펌프 오락실이 하나도 없는 목록에서 고르게 된다(0곳).
+      // 전체 목록(fullListRef)이 있으면 그것을 바탕으로 하고, 같은 오락실은 더 최근 조회의
+      // 값(제보 반영)으로 덮는다. 검색어가 걸려 있으면 예전처럼 손에 든 목록 — 목록 화면이
+      // 그 검색 결과라 말과 화면이 같아야 한다. 단, 기준점을 옮기면 검색어를 지우므로
+      // (위 setQ) 그때는 전체 목록을 쓴다 — 옮겨 간 동네는 손에 든 목록 밖일 수 있다.
+      const source =
+        fullListRef.current && (!searchText || jump !== null)
+          ? mergeById(fullListRef.current, arcades)
+          : arcades;
+      const hasSearchMachine = (a: Arcade) =>
+        a.machines.some((m) => searchMachineIds.includes(m.id));
+      const pool = source.filter(
         (a) =>
           (pivot === null || a.id !== pivot.id) &&
-          (searchMachineIds.length === 0 ||
-            a.machines.some((m) => searchMachineIds.includes(m.id))),
+          (searchMachineIds.length === 0 || hasSearchMachine(a)),
       );
 
+      // 그 기종을 등록한 곳이 **전국에** 없는지. 전체 목록을 아는 때만 단정한다 —
+      // 반경·검색어·기종으로 좁혀 받은 arcades 로는 "근처에 없음" 과 가를 수 없다.
+      // 반경 없이 좌표만 보낸 조회는 걸러지지 않은 전체라(fetchArcades) 그것도 쓴다.
+      const nationwide =
+        fullListRef.current ??
+        (radiusKm === RADIUS_NONE && !searchText && machineIds.length === 0 ? arcades : null);
+      const machineUnregistered =
+        searchMachineIds.length > 0 && nationwide !== null && !nationwide.some(hasSearchMachine);
+
+      const weights = weightsFromOrder(next);
       const scored = withinRadius(
         rankArcades({
           arcades: pool,
           origin: searchOrigin,
           machineIds: searchMachineIds,
-          weights: weightsFromOrder(next),
-          radiusKm: scoreRadiusKm,
+          weights,
+          radiusKm: searchRadiusKm > 0 ? searchRadiusKm : SCORE_RADIUS_FALLBACK_KM,
         }),
         searchOrigin,
-        radiusKm,
+        searchRadiusKm,
       );
 
       // 1위를 선택만 한다 — 지도는 그 자리로 움직이고 목록에도 표시되지만,
@@ -664,30 +954,53 @@ export default function ArcadeFinder() {
 
       return {
         total: scored.length,
-        radiusKm,
+        radiusKm: searchRadiusKm,
         hasOrigin: searchOrigin !== null,
         top: scored.slice(0, 3).map((s) => ({
           name: s.arcade.name,
           score: s.score,
           distanceLabel: s.distanceKm === null ? null : formatDistance(s.distanceKm),
           reason: rankReason(s),
+          // 근거가 하나도 없으면 이유가 이미 "비교할 정보가 아직 없습니다" 라 다시 늘어놓지 않는다.
+          missing: s.topFactor === null ? [] : missingFactors(s, weights),
         })),
         machineNames: constraints?.machineIds.length
           ? constraints.machineNames
-          : machines.filter((m) => machineIds.includes(m.id)).map((m) => m.shortName),
+          : machines.filter((m) => searchMachineIds.includes(m.id)).map((m) => m.shortName),
+        machineUnregistered,
         excluded: pivot?.name ?? null,
-        // 기준점이 뛰면(다른 동네의 오락실을 언급) 손에 든 목록은 옛 기준점
-        // 주변뿐이다 — 재조회가 돌아오면 결과가 늘 수 있다고 미리 말한다.
+        placeName: place?.name ?? null,
+        // 기준점이 뛰면(다른 동네의 오락실·지역을 언급) 손에 든 목록은 옛 기준점
+        // 주변뿐이다 — 재조회가 돌아오면 결과가 늘 수 있다고 미리 말한다. 조건을 풀었는데
+        // 전체 목록이 없을 때도 같다 (손에 든 목록은 풀기 전 조건으로 받은 것이다).
         stale:
           loading ||
-          (pivot !== null &&
-            (debouncedQ.trim() !== '' ||
+          (clear && fullListRef.current === null) ||
+          (jump !== null &&
+            fullListRef.current === null &&
+            (searchText !== '' ||
               (anchor !== null &&
-                distanceKm(anchor, { lat: pivot.lat, lng: pivot.lng }) > REFETCH_MOVE_KM))),
+                distanceKm(anchor, { lat: jump.lat, lng: jump.lng }) > REFETCH_MOVE_KM))),
       };
     },
-    [arcades, origin, machineIds, radiusKm, scoreRadiusKm, machines, setOrder, loading, anchor, debouncedQ],
+    [arcades, origin, machineIds, radiusKm, machines, setOrder, loading, anchor, searchText],
   );
+
+  /**
+   * 도우미 문장의 지역 이름을 좌표로 — 검색창의 지역 이동(submitSearch)과 같은 API 다.
+   * 실패는 null 로 접는다: 지역을 못 찾으면 지역 없이 찾을 뿐, 탐색 자체를 막지 않는다.
+   */
+  const locatePlace = useCallback(async (query: string): Promise<MentionedPlace | null> => {
+    if (!isPlaceQuery(query)) return null;
+    try {
+      const res = await fetch(`/api/places?q=${encodeURIComponent(query)}`);
+      if (!res.ok) return null;
+      const data = (await res.json()) as { place?: Place | null };
+      return data.place ? { name: data.place.name, lat: data.place.lat, lng: data.place.lng } : null;
+    } catch {
+      return null;
+    }
+  }, []);
 
   /**
    * 챗봇 트리거 문장에서 제약 추출. 전체 목록(fullListRef)으로 대조한다 —
@@ -701,81 +1014,92 @@ export default function ArcadeFinder() {
   );
 
   // ── 위치 ───────────────────────────────────────────────────
-  const startFollow = () => {
+  /** 추적만 켠다 — 반경은 건드리지 않는다 (새로고침 되살리기가 저장된 반경 그대로 켤 때 쓴다) */
+  const beginFollow = () => {
     setFollow(true);
     live.start();
   };
 
-  /** 추적만 끄고 마지막 좌표는 기준점으로 남긴다 */
-  const stopFollow = () => {
-    setFixedCenter(live.coord ?? fixedCenter);
-    setFollow(false);
-    live.stop();
+  /**
+   * 내 위치 추적 켜기 (지도의 내 위치 단추).
+   * 끌 때 반경을 풀므로(stopFollow), 반경이 없으면 처음 켤 때처럼 기본 반경으로 건다 —
+   * 안 그러면 한 번 껐다 켠 뒤로는 원이 다시 나오지 않는다.
+   */
+  const startFollow = () => {
+    beginFollow();
+    setRadiusKm((r) => (r === RADIUS_NONE ? DEFAULT_RADIUS_KM : r));
   };
 
-  const clearCenter = () => {
+  /**
+   * 추적 끄기 = **위치 해제**. 기준점 · 반경 · "○○ 주변을 보는 중" 안내까지 모두 지운다.
+   *
+   * 전에는 마지막 좌표를 기준점으로 남기고, 기준점을 지우는 것은 사이드바의 '위치 해제' 가
+   * 따로 맡았다. 그 줄(내 위치 · 반경 선택 · 위치 해제)을 지도 쪽 단추와 겹친다며 걷어 낸 뒤로는
+   * (2026-10-01) 이 단추가 위치를 지우는 유일한 길이라, 끄면 위치를 쓰기 전으로 돌아간다.
+   * 원이 남아 "꺼진 게 맞나" 가 되던 것(같은 날 먼저 고침)도 함께 풀린다.
+   */
+  const stopFollow = () => {
     setFollow(false);
     live.stop();
     setFixedCenter(null);
+    setRadiusKm(RADIUS_NONE);
     setPlaceNotice(null);
   };
 
-  // ── 지역 검색으로 지도 이동 ────────────────────────────────
+  /**
+   * 위치 권한이 이미 '허용' 이면 처음부터 내 위치 · 가까운 순으로 연다 (2026-11-20 사용성 시험 F-2).
+   *
+   * 전에는 권한을 허용해 둔 사람도 첫 화면이 서울 전체 '평점 높은 순' 이었다 — 평점은 대부분 비어
+   * 있어 순서가 뜻이 없었고, 글자 없는 과녁을 눌러야 '가까운 순' 이 됐다.
+   * 묻지 않고 켜는 건 이미 허용한 사이트일 때(permissions.query → 'granted')뿐이다. 아직 안 물었으면
+   * 첫 화면에서 권한 창을 띄우지 않고, 목록 위 '내 위치로 가까운 곳 보기' 단추가 맡는다.
+   *
+   * 건너뛰는 때 — 오락실 링크(?arcade=)로 왔을 때(거리로 잘려 그 오락실이 목록에서 빠질 수 있다),
+   * 같은 창에서 돌아왔을 때(VIEW_STORE_KEY 되살리기가 위치 추적 여부까지 정한다).
+   */
+  useEffect(() => {
+    if (initialArcadeId !== null) return;
+    try {
+      if (sessionStorage.getItem(VIEW_STORE_KEY)) return;
+    } catch {
+      // 저장소를 못 읽으면 처음 온 것으로 본다
+    }
+    const perms = typeof navigator !== 'undefined' ? navigator.permissions : undefined;
+    if (!perms?.query) return;
+    let cancelled = false;
+    perms
+      .query({ name: 'geolocation' as PermissionName })
+      .then((s) => {
+        if (!cancelled && s.state === 'granted') startFollow();
+      })
+      .catch(() => {
+        // permissions API 를 모르는 브라우저 — 단추로 켜면 된다
+      });
+    return () => {
+      cancelled = true;
+    };
+    // 마운트 때 한 번 — startFollow 는 setState 와 live.start(고정 참조)만 쓴다
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── 검색칸 Enter ───────────────────────────────────────────
   /** 지역 이동을 지도에 알리는 신호 (MapPane centerNonce 주석) */
   const [centerNonce, setCenterNonce] = useState(0);
   const [placeBusy, setPlaceBusy] = useState(false);
-  /** "○○ 주변으로 이동했습니다" 한 줄. 기준점을 해제하면 같이 사라진다 */
+  /** "'○○' 주변을 보고 있어요" 한 줄. 기준 위치를 지우면 같이 사라진다 */
   const [placeNotice, setPlaceNotice] = useState<string | null>(null);
 
-  /**
-   * 검색어를 지역 이름으로 보고 그 좌표로 기준점을 옮긴다.
-   *
-   * 버튼(과 Enter)으로만 부른다 — 타이핑마다 부르면 부분 입력("강남ㅇ")으로
-   * 지도가 튀고, 지역 검색 API 의 일일 한도도 갉아먹는다 (app/api/places 주석).
-   *
-   * 성공하면 검색어를 지운다: 지역 이름은 오락실 이름·주소 필터로는 대개
-   * 0곳이라, 남겨 두면 방금 이동한 동네가 빈 목록으로 보인다.
-   */
-  /** 지도 이동 신호 — 지점명 검색(줌 포함)과 '내 위치로 이동'(줌 유지)이 쓴다 */
+  /** 지도 이동 신호 — 검색 결과 모두 보기(fitBox) · 시·도 보기 · '내 위치로 가기'(줌 유지)가 쓴다 */
   const [focusPoint, setFocusPoint] = useState<{
     lat: number;
     lng: number;
     zoom?: number;
+    fitBox?: LatLngBox;
     nonce: number;
   } | null>(null);
 
   /**
-   * 검색이 찾아낸 **우리 오락실**로 이동 — 건물이 보이는 수준(SPOT_ZOOM)까지 당긴다.
-   *
-   * 지역 이동(jumpToPlace)과 같은 기계를 탄다: 기준점을 그 지점으로 옮기고
-   * 검색어를 지운다. 검색어를 남겨 두면 목록이 그 한 곳으로 걸러진 채라
-   * **주변 오락실이 안 나온다** — 지점을 찾아간 사람이 다음으로 보는 건
-   * "여기 말고 근처엔 뭐가 있나" 다. 반경 전체 + 화면(뷰포트) 필터가
-   * 거리 줌에서 그 골목 주변 목록을 만들고, 거리순 정렬의 기준도 그 지점이 된다.
-   *
-   * 지역 이동과 다른 점은 둘: 그 지점을 선택해 두고(핀·목록 하이라이트),
-   * 줌을 거리 수준까지 당긴다.
-   */
-  const jumpToArcade = (arcade: Arcade) => {
-    setSelectedId(arcade.id);
-    // 좁은 폭에서 상세가 지도를 밀어내면(≤1180px display:none) 이동이 안 보인다.
-    closeDetail();
-    setFollow(false);
-    live.stop();
-    setFixedCenter({ lat: arcade.lat, lng: arcade.lng });
-    setRadiusKm(RADIUS_NONE);
-    setQ('');
-    setPlaceNotice(`'${arcade.name}' 주변을 보는 중 — 필요하면 위에서 반경을 걸 수 있습니다.`);
-    setFocusPoint((prev) => ({
-      lat: arcade.lat,
-      lng: arcade.lng,
-      zoom: SPOT_ZOOM,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-  };
-
-  /**
-   * 상태줄의 '내 위치로 이동' — 추적 중인 좌표로 지도만 되돌린다.
+   * 상태줄의 '내 위치로 가기' — 추적 중인 좌표로 지도만 되돌린다.
    *
    * 추적 중에는 지도가 좌표를 따라가지만(followCenter), 주변을 보러 지도를
    * 끌고 나가면 다음 좌표가 올 때까지 돌아오지 않는다 — 걸음을 멈추고 서
@@ -788,38 +1112,182 @@ export default function ArcadeFinder() {
     setFocusPoint((prev) => ({ lat, lng, nonce: (prev?.nonce ?? 0) + 1 }));
   };
 
-  const jumpToPlace = async () => {
-    const query = q.trim();
-    if (!isPlaceQuery(query) || placeBusy) return;
+  /**
+   * 이름 · 주소로 찾은 곳을 **모두** 지도에 맞춘다 (F-4). 검색어는 남긴다.
+   *
+   * 전에는 Enter 가 첫 결과 한 곳으로 줌 18까지 날아가고 검색어를 지웠다 — '부천' 13곳이
+   * '보라카이 오락실 1곳 · 925곳은 화면 밖' 으로 바뀌어 무엇을 찾았는지 남지 않았다.
+   * 한 곳으로 가는 건 이제 목록에서 그 줄을 누를 때뿐이다.
+   */
+  const fitResults = (raw: string, text: string, matches: readonly Arcade[]) => {
+    setInterp({ raw, textQ: text, placeLabel: null });
+    setPlaceNotice(null);
+    const box = boxOf(matches);
+    if (!box) return;
+    // ≤1180px 에서는 상세가 지도를 가린다 — 맞춘 지도가 보이게 닫는다
+    if (detailOpen) closeDetail();
+    setFocusPoint((prev) => ({
+      ...boxCenter(box),
+      // 한 곳뿐이어도 건물까지(SPOT_ZOOM)는 안 당긴다 — 둘레가 보여야 "어디쯤" 이 읽힌다
+      zoom: SPOT_ZOOM - 2,
+      fitBox: box,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  };
+
+  /**
+   * 상호 조각까지 맞는 **한 곳**을 고른다 ('서울대 짱' → 짱오락실 서울대입구점).
+   * 목록에서 그 줄을 누른 것과 같다 — 선택하고 상세를 연다. 지도는 그곳으로 옮기되
+   * fitResults 처럼 둘레가 보이는 줌에 둔다. 검색어는 남긴다.
+   */
+  const pickResult = (raw: string, text: string, arcade: Arcade) => {
+    setInterp({ raw, textQ: text, placeLabel: null });
+    setPlaceNotice(null);
+    setFocusPoint((prev) => ({
+      lat: arcade.lat,
+      lng: arcade.lng,
+      zoom: SPOT_ZOOM - 2,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    openDetail(arcade.id);
+  };
+
+  /**
+   * 검색칸 Enter (와 옆 단추). 친 말을 도우미와 같은 규칙으로 읽는다 (lib/finder-search.ts, F-5).
+   *
+   *  - 게임 이름('사볼' · '투덱')은 게임 칩을 켠다
+   *  - 나머지가 이름 · 주소로 여러 곳이면 그곳들을 모두 지도에 맞춘다 ('부천')
+   *  - 한 곳 이하인데 지명이면 그 위치 주변을 가까운 순으로 ('서울대입구' · '홍대 사볼')
+   *  - 시 · 도 이름은 그 지역 전체가 보이는 줌으로
+   *
+   * 검색어는 지우지 않는다. 기준 위치 이름은 지역 검색이 돌려준 상호가 아니라 **사용자가 친 말**이다
+   * — '홍대 사볼' 이 처음 보는 ''사부작크래프트' 주변' 으로 바뀌던 문제 (F-4).
+   * 지역 검색 API 는 하루 한도가 있어 타이핑마다가 아니라 Enter 에서만 부른다 (app/api/places 주석).
+   */
+  const submitSearch = async (value: string) => {
+    const raw = value.trim();
+    if (!raw || placeBusy) return;
+    setFavOnly(false);
+    const reading = readSearch(raw, machines);
+    if (reading.machineIds.length) setMachineIds(reading.machineIds);
+    const filterIds = reading.machineIds.length ? reading.machineIds : machineIds;
+
+    // '즐겨찾기 사볼' · '내 주변 펌프' — 도우미와 같은 말로 기준을 고른다 (lib/chat-intent.ts)
+    const baseHint = detectBaseHint(raw);
+    if (baseHint === 'favorites' && favorites.canFavorite) {
+      setInterp({ raw, textQ: null, placeLabel: null });
+      setPlaceNotice(null);
+      setFavOnly(true);
+      return;
+    }
+    if (baseHint === 'near' && !reading.placeQuery) {
+      setInterp({ raw, textQ: null, placeLabel: null });
+      setPlaceNotice(null);
+      if (!follow) startFollow();
+      return;
+    }
+
+    // 게임 이름뿐 — 칩만 켜고 보던 지도에서 찾는다
+    if (!reading.textQuery) {
+      setInterp({ raw, textQ: null, placeLabel: null });
+      setPlaceNotice(
+        `${reading.machineNames.join(' · ')} 있는 곳만 보여 드려요. 다른 동네는 지도를 옮기거나 동네 이름을 함께 써 주세요`,
+      );
+      return;
+    }
+    const text = reading.textQuery;
+
+    // 시·도 이름("전남" · "충청남도" · "서울")은 지역 검색에 묻지 않고 그 시·도의 한가운데로, 도 전체가
+    // 보이는 줌으로 옮긴다 (lib/region-cluster.ts provinceOf). 지역 검색은 "전남" 에 가게 하나를 돌려준다.
+    const province = provinceOf(text);
+    if (province) {
+      setFollow(false);
+      live.stop();
+      setFixedCenter({ lat: province.lat, lng: province.lng });
+      setRadiusKm(RADIUS_NONE);
+      setSelectedId(null);
+      if (detailOpen) closeDetail();
+      setFocusPoint((prev) => ({
+        lat: province.lat,
+        lng: province.lng,
+        zoom: province.isCity ? METRO_ZOOM : PROVINCE_ZOOM,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      setInterp({ raw, textQ: null, placeLabel: province.label });
+      setPlaceNotice(`'${province.label}' 지역을 보고 있어요. 지도를 끌거나 당겨 동네를 골라 보세요`);
+      return;
+    }
+
     setPlaceBusy(true);
     try {
-      const res = await fetch(`/api/places?q=${encodeURIComponent(query)}`);
-      const data = (await res.json()) as { place?: Place | null; error?: string };
+      // 1) 이름 · 주소로 몇 곳인지 — 켜진(또는 방금 켠) 게임 칩까지 걸어서
+      const params = new URLSearchParams({ q: text });
+      if (filterIds.length) params.set('machines', filterIds.join(','));
+      const res = await fetch(`/api/arcades?${params}`);
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setPlaceNotice(data.error ?? '지역 검색에 실패했습니다');
+        setPlaceNotice(data.error ?? '찾지 못했어요. 잠시 뒤 다시 시도해 주세요');
         return;
       }
-      if (!data.place) {
-        setPlaceNotice(`'${query}' 를 찾지 못했습니다. 지역·역 이름으로 다시 써 보세요.`);
+      const matches = (data.arcades as Arcade[]) ?? [];
+      const placeQuery =
+        reading.placeQuery && isPlaceQuery(reading.placeQuery) ? reading.placeQuery : null;
+      const picked = pickNamedMatch(matches, reading.nameHints);
+      const { action, fallbackFit } = chooseSearchAction({
+        textMatches: matches.length,
+        placeQuery,
+        namedPick: picked !== null,
+      });
+
+      if (action === 'pick' && picked) {
+        pickResult(raw, text, picked);
+        return;
+      }
+      if (action === 'fit') {
+        fitResults(raw, text, matches);
+        return;
+      }
+      if (action === 'none' || placeQuery === null) {
+        setInterp({ raw, textQ: text, placeLabel: null });
+        setPlaceNotice(`'${raw}' 에 맞는 오락실이나 동네를 찾지 못했어요. 동네나 역 이름으로 다시 써 주세요`);
+        return;
+      }
+
+      // 2) 지명으로 — 그 위치를 기준으로 가까운 순
+      const pres = await fetch(`/api/places?q=${encodeURIComponent(placeQuery)}`);
+      const pdata = (await pres.json().catch(() => ({}))) as { place?: Place | null; error?: string };
+      if (!pres.ok || !pdata.place) {
+        if (fallbackFit) {
+          fitResults(raw, text, matches);
+          return;
+        }
+        setInterp({ raw, textQ: text, placeLabel: null });
+        setPlaceNotice(
+          pres.ok
+            ? `'${placeQuery}' 에 맞는 동네를 찾지 못했어요. 동네나 역 이름으로 다시 써 주세요`
+            : (pdata.error ?? '동네를 찾지 못했어요. 잠시 뒤 다시 시도해 주세요'),
+        );
         return;
       }
       // 기존 기준점 기계를 그대로 탄다 (runSearch 의 pivot 과 같은 방식) —
-      // 재조회·거리 계산·반경 원이 전부 따라온다.
+      // 재조회·거리 계산·지도 이동이 전부 따라온다.
       setFollow(false);
       live.stop();
-      setFixedCenter({ lat: data.place.lat, lng: data.place.lng });
-      // 이동 직후는 **반경 전체**가 기본이다 — 그 동네를 보러 왔는데 원으로
+      setFixedCenter({ lat: pdata.place.lat, lng: pdata.place.lng });
+      // 이동 직후는 **거리 제한 없음**이 기본이다 — 그 동네를 보러 왔는데 원으로
       // 잘라 놓으면 지도를 조금만 끌어도 목록이 빈다. 좁히는 건 사용자 몫.
       setRadiusKm(RADIUS_NONE);
-      setQ('');
       // 이전에 보던 오락실 선택은 이전 동네의 맥락이다. 남겨 두면 선택 고정
       // 규칙(selectedFirst) 때문에 "가까운 순" 1번에 11km 밖 지점이 앉는다.
       setSelectedId(null);
-      closeDetail();
+      if (detailOpen) closeDetail();
       setCenterNonce((n) => n + 1);
-      setPlaceNotice(`'${data.place.name}' 주변을 보는 중 — 필요하면 위에서 반경을 걸 수 있습니다.`);
+      // 검색칸의 글자는 남기되 이름 · 주소 필터로는 쓰지 않는다 — '서울대입구' 를 글자로 거르면
+      // 이름에 그 말이 든 1곳만 남고 64m 옆 오락실이 빠진다 (F-5).
+      setInterp({ raw, textQ: null, placeLabel: placeQuery });
+      setPlaceNotice(aroundNotice(placeQuery));
     } catch {
-      setPlaceNotice('네트워크 오류로 지역을 찾지 못했습니다');
+      setPlaceNotice(NETWORK_ERROR);
     } finally {
       setPlaceBusy(false);
     }
@@ -829,6 +1297,74 @@ export default function ArcadeFinder() {
     setMachineIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
+
+  /**
+   * 목록을 좁히는 조건(기종 필터 · 반경)을 한꺼번에 푼다 — 빈 목록의 '조건 모두 풀기'.
+   * 기준점과 위치 추적은 그대로 둔다. 그건 "어디서 보는가" 지 걸러 내는 조건이 아니라,
+   * 지도 아래 반경 칩의 '반경 탐색 해제' 와 같은 규칙이다.
+   */
+  const clearConditions = useCallback(() => {
+    setMachineIds([]);
+    setRadiusKm(RADIUS_NONE);
+  }, []);
+
+  // ── 새로고침해도 그 자리로 ─────────────────────────────────
+  // 적어 두는 것과 되살리는 것은 VIEW_STORE_KEY 주석. 위치 추적이 켜져 있었으면 다시 켠다 —
+  // 브라우저가 위치 권한을 다시 물을 수 있다(권한을 '허용' 으로 둔 사이트면 묻지 않는다).
+  useSessionSnapshot(
+    VIEW_STORE_KEY,
+    {
+      q,
+      machineIds,
+      radiusKm,
+      follow,
+      center: fixedCenter,
+      sort,
+      placeNotice,
+      sidebarOpen,
+      interp: interpActive ? interp : null,
+      favOnly: favOnlyRaw,
+    },
+    (saved) => {
+      if (!isReturnVisit(initialArcadeId)) return;
+      const savedQ = savedString(saved.q);
+      if (savedQ) {
+        setQ(savedQ);
+        setDebouncedQ(savedQ); // 300ms 를 기다리지 않고 그 검색어로 바로 조회한다
+        // Enter 로 해석해 둔 검색어면 해석째로 — 안 그러면 '서울대입구' 가 글자 검색으로 돌아간다
+        const si = saved.interp as { raw?: unknown; textQ?: unknown; placeLabel?: unknown } | null;
+        if (si && si.raw === savedQ.trim()) {
+          setInterp({
+            raw: savedQ.trim(),
+            textQ: savedString(si.textQ) ?? null,
+            placeLabel: savedString(si.placeLabel) ?? null,
+          });
+        }
+      }
+      if (saved.favOnly === true) setFavOnly(true);
+      if (Array.isArray(saved.machineIds)) {
+        setMachineIds(saved.machineIds.filter((id): id is number => Number.isInteger(id)));
+      }
+      const radius = savedNumber(saved.radiusKm);
+      if (radius === RADIUS_NONE || (radius !== undefined && RADIUS_OPTIONS.includes(radius))) {
+        setRadiusKm(radius);
+      }
+      const center = savedCoord(saved.center);
+      if (center) {
+        setFixedCenter(center);
+        // "○○ 주변을 보는 중" 은 그 기준점의 설명이라 기준점이 있을 때만 되살린다
+        const notice = savedString(saved.placeNotice);
+        if (notice) setPlaceNotice(notice);
+      }
+      if (saved.sort === 'score' || saved.sort === 'distance' || saved.sort === 'rating') {
+        setSort(saved.sort);
+      }
+      if (typeof saved.sidebarOpen === 'boolean') setSidebarOpen(saved.sidebarOpen);
+      // startFollow 가 아니다 — 그쪽은 반경이 없으면 기본 반경을 거는데, 되살릴 때는 저장된
+      // 반경('반경 탐색 해제' 포함)을 그대로 둬야 한다.
+      if (saved.follow === true) beginFollow();
+    },
+  );
 
   // ── 액션 ───────────────────────────────────────────────────
   // 등록·수정 폼은 사이드바 안에 뜬다. 접어 둔 채로 열면 아무 일도 일어나지
@@ -866,7 +1402,15 @@ export default function ArcadeFinder() {
   // useCallback: memo(ArcadeList) 에 그대로 내려가는 참조다.
   const handleDelete = useCallback(
     async (arcade: Arcade) => {
-      if (!confirm(`'${arcade.name}' 을(를) 삭제할까요? 되돌릴 수 없습니다.`)) return;
+      // 이름 뒤에 곧바로 조사를 붙이지 않는다(을/를이 받침에 따라 갈린다) — '오락실' 을
+      // 사이에 두면 조사가 그쪽에 붙는다 (listEmptyState 와 같은 수). 리뷰·제보는
+      // FK 가 CASCADE 라 함께 지워진다 (prisma/schema.prisma).
+      if (
+        !confirm(
+          `'${arcade.name}' 오락실을 지울까요? 리뷰와 제보도 함께 지워지고 되돌릴 수 없어요.`,
+        )
+      )
+        return;
       const res = await fetch(`/api/arcades/${arcade.id}`, { method: 'DELETE' });
       if (res.ok) {
         if (selectedId === arcade.id) {
@@ -879,7 +1423,7 @@ export default function ArcadeFinder() {
         // 401/403 이면 세션이 끊긴 것이다 — "실패했습니다" 만으로는 다시 로그인해야
         // 한다는 걸 알 수 없다.
         const data = await res.json().catch(() => null);
-        alert(data?.error ?? '삭제에 실패했습니다');
+        alert(data?.error ?? '오락실을 지우지 못했어요. 다시 시도해 주세요');
       }
     },
     [selectedId, mode, fetchArcades, closeForm],
@@ -908,28 +1452,14 @@ export default function ArcadeFinder() {
   const handleSelect = useCallback((id: number) => openDetail(id), [openDetail]);
 
   /**
-   * 목록 줄 — 데스크톱에서는 핀과 똑같이 상세를 열지만, 모바일(세로 스택,
-   * ≤860px)에서는 **지도 이동까지만** 합니다. 상세는 지도 핀을 눌러야 열립니다.
+   * 목록 줄 — 핀과 똑같이 상세를 연다. 휴대폰도 같다 (2026-11-20 사용성 시험 F-3).
    *
-   * 폰에서는 목록·지도·상세가 한 화면에 다 들어가지 않아서, 줄을 누를 때마다
-   * 상세가 지도를 밀어내면 "목록에서 골라 위치를 훑어보는" 흐름이 끊깁니다.
-   * 선택(selectedId)만 바꾸면 지도가 그 좌표로 따라가고(NaverMap 의 센터링
-   * 이펙트), 열려 있던 상세는 닫아 지도가 보이게 합니다.
-   *
-   * 판정은 useIsStacked (matchMedia 구독) — CSS 의 스택 경계와 같은 값이고,
-   * 창 크기를 바꾸면 그 자리에서 따라 바뀝니다.
+   * 전에는 휴대폰(세로 스택, ≤860px)에서 줄을 누르면 지도 이동까지만 하고, 상세는 지도 말풍선을
+   * 다시 눌러야 열렸다. "목록에서 골라 위치를 훑어보라" 는 뜻이었지만, 시험한 세 사람 모두 카드를
+   * 두세 번 누르다 막혔다 — 카드에 '자세히' 같은 단서도 없었다. 위치는 상세의 '지도에서 보기' 가 맡는다.
+   * 상세는 히스토리 한 칸이라(openDetail) 뒤로 가기 한 번이면 목록으로 돌아온다.
    */
-  const handleListSelect = useCallback(
-    (id: number) => {
-      // 폰에서는 지도 이동까지만 — 히스토리에 쌓을 '열림' 이 없다.
-      if (stacked) {
-        setSelectedId(id);
-        return;
-      }
-      openDetail(id);
-    },
-    [stacked, openDetail],
-  );
+  const handleListSelect = useCallback((id: number) => openDetail(id), [openDetail]);
 
   /**
    * 상세 "닫기". 패널만 치우고 선택은 남긴다 — 목록 하이라이트·지도 핀이 유지된다.
@@ -987,26 +1517,40 @@ export default function ArcadeFinder() {
   /**
    * 목록 머리글의 한 줄. 개수만 쓰지 않고 **무슨 순서인지**까지 적는다 —
    * 같은 "30곳" 이 가까운 순일 때와 평점 순일 때 전혀 다른 목록이다.
-   * 30곳으로 잘렸으면 분모를 함께 적는다 ("화면 안 248곳 중 30곳").
+   * 30곳으로 잘렸으면 분모를 함께 적는다 ("지도에 보이는 248곳 중 30곳").
+   *
+   * "화면 안" 이라고 쓰지 않는다. 세는 범위는 **지도 영역**인데(inViewport), 폰에서
+   * 목록을 펼치면 목록이 화면 위쪽을 차지하고 지도가 아래로 줄어든다. 그때 "화면 안
+   * 94곳" 이 "65곳" 으로 바뀌면 화면은 그대로인데 숫자만 줄어든 것으로 읽혔다
+   * (2026-10-22 첫 사용자 점검). 세는 대상의 이름을 그대로 쓰면 지도가 줄어든 만큼
+   * 줄었다는 것이 눈앞에서 보인다.
    */
-  // 검색 중에는 "화면 안" 이 아니다 — 전국에서 찾은 결과다. 같은 말을 쓰면
-  // 화면 밖의 결과가 어디서 왔는지 설명이 안 된다.
-  const listCountLabel = searching
-    ? inViewport.length > ordered.length
-      ? `검색 결과 ${inViewport.length}곳 중 ${ordered.length}곳 · ${orderLabel(listSort)}`
-      : `검색 결과 ${inViewport.length}곳 · ${orderLabel(listSort)}`
-    : inViewport.length > ordered.length
-      ? `화면 안 ${inViewport.length}곳 중 ${ordered.length}곳 · ${orderLabel(listSort)}`
-      : `화면 안 ${ordered.length}곳 · ${orderLabel(listSort)}`;
+  // 검색 중에는 지도 범위가 아니다 — 전국에서 찾은 결과다. 같은 말을 쓰면
+  // 지도 밖의 결과가 어디서 왔는지 설명이 안 된다.
+  const placeLabel = interpActive ? interp.placeLabel : null;
+  const listCountLabel = favOnly
+    ? `즐겨찾기 ${ordered.length}곳 · ${orderLabel(listSort)}`
+    : searching
+      ? inViewport.length > ordered.length
+        ? `검색 결과 ${inViewport.length}곳 중 ${ordered.length}곳 · ${orderLabel(listSort)}`
+        : `검색 결과 ${inViewport.length}곳 · ${orderLabel(listSort)}`
+      : // Enter 로 지명에 옮겨 왔으면 사용자가 친 그 말로 "'서울대입구' 주변" 을 앞에 붙인다 (F-5)
+        `${placeLabel ? `'${placeLabel}' 주변 · ` : ''}${
+          inViewport.length > ordered.length
+            ? `지도에 보이는 ${inViewport.length}곳 중 ${ordered.length}곳`
+            : `지도에 보이는 ${ordered.length}곳`
+        } · ${orderLabel(listSort)}`;
 
-  const hint = listHint({
-    canFavorite: favorites.canFavorite,
-    listedCount: listed.length,
-    offscreen,
-    hasOrigin: origin !== null,
-    truncated: inViewport.length > ordered.length,
-    searching,
-  });
+  const hint = favOnly
+    ? null
+    : listHint({
+        canFavorite: favorites.canFavorite,
+        listedCount: listed.length,
+        offscreen,
+        hasOrigin: origin !== null,
+        truncated: inViewport.length > ordered.length,
+        searching,
+      });
 
   /**
    * 목록이 비었을 때 그 자리에 들어갈 것 (왜 비었는지 + 다음 행동).
@@ -1016,43 +1560,69 @@ export default function ArcadeFinder() {
    */
   const emptyState = useMemo(
     () =>
-      listEmptyState({
-        loading,
-        searching,
-        offscreen,
-        machineNames: machines
-          .filter((m) => machineIds.includes(m.id))
-          .map((m) => m.shortName || m.name),
-        matchedTotal: arcades.length,
-        onClearMachines: () => setMachineIds([]),
-      }),
-    [loading, searching, offscreen, machines, machineIds, arcades.length],
+      favOnly ? (
+        fullListBusy ? null : machineIds.length > 0 ? (
+          <>
+            <p className="muted">고른 게임이 모두 있는 즐겨찾기가 없어요</p>
+            <button type="button" className="btn btn-sm" onClick={() => setMachineIds([])}>
+              고른 게임 풀기
+            </button>
+          </>
+        ) : (
+          <p className="muted">
+            아직 즐겨찾기에 담은 곳이 없어요. 목록에서 오락실 이름 옆 ☆ 를 눌러 담아 주세요
+          </p>
+        )
+      ) : (
+        listEmptyState({
+          loading,
+          searching,
+          query: searchText,
+          offscreen,
+          machineNames: machines
+            .filter((m) => machineIds.includes(m.id))
+            .map((m) => m.shortName || m.name),
+          // 반경은 기준점이 있고 검색 중이 아닐 때만 목록을 자른다 (inRadius)
+          radiusKm: origin !== null && !searching ? radiusKm : 0,
+          matchedTotal: arcades.length,
+          onClearMachines: () => setMachineIds([]),
+          onClearConditions: clearConditions,
+        })
+      ),
+    [favOnly, fullListBusy, loading, searching, searchText, offscreen, machines, machineIds, origin, radiusKm, arcades.length, clearConditions],
   );
 
-  /**
-   * 검색의 첫 매치 — 버튼·Enter 가 갈 곳.
-   *
-   * 매치가 있으면 그 지점으로(거리 줌), 없으면 지역 검색으로 간다. "강남대로"
-   * 처럼 지역이면서 매치도 있는 검색어는 지점 쪽이 이긴다 — 그 매치들이
-   * 어차피 그 지역에 있고, 눈앞의 목록과 버튼이 같은 것을 가리켜야 한다.
-   * 조회가 도는 동안은 비워 둔다: 옛 검색어의 첫 줄로 점프하면 안 된다.
-   *
-   * **예외는 시 단위 검색이다**(isCityQuery). '청주시' 는 그 도시를 보러 온
-   * 검색인데 지점 쪽이 이기면 시내 어느 한 곳으로 줌 18까지 당겨져, 도시는
-   * 못 보고 낯선 골목에 떨어진다. 그래서 매치가 있어도 비워 두고 지역
-   * 이동(jumpToPlace)으로 보낸다 — 선택 없이 시가 드는 줌으로.
-   */
-  const topMatch =
-    searching && !loading && !isCityQuery(q) ? listed[0]?.arcade : undefined;
+  // 엔터 = submitSearch (찾은 곳 모두 보기 · 지명이면 그 주변). 모바일 키보드의 입력 키 · 한글 조합
+  // 중 엔터까지 받고, 터치 화면에서는 키보드를 내려 지도가 보이게 한다 (lib/use-search-enter.ts).
+  const search = useSearchEnter((value) => void submitSearch(value));
+  const searchInputRef = search.inputProps.ref;
 
-  const jumpBySearch = () => {
-    if (topMatch) {
-      jumpToArcade(topMatch);
+  // 손잡이로 목록을 펼치면 검색칸으로 초점을 보낸다 (F-1 — 펼쳐도 초점이 손잡이에 남아 Tab 을
+  // 수십 번 눌러야 했다). 터치 화면은 키보드가 올라와 목록을 가리므로 보내지 않는다.
+  useEffect(() => {
+    if (focusSearchNonce === 0) return;
+    if (window.matchMedia('(pointer: coarse)').matches) return;
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, [focusSearchNonce, searchInputRef]);
+
+  /** 즐겨찾기 모아 보기를 켜면 담은 곳이 모두 들게 지도를 맞춘다 — 켤 때 한 번 */
+  const favFitted = useRef(false);
+  useEffect(() => {
+    if (!favOnly) {
+      favFitted.current = false;
       return;
     }
-    void jumpToPlace();
-  };
-
+    if (favFitted.current || favPool.length === 0) return;
+    favFitted.current = true;
+    const box = boxOf(favPool);
+    if (!box) return;
+    setFocusPoint((prev) => ({
+      ...boxCenter(box),
+      zoom: SPOT_ZOOM - 2,
+      fitBox: box,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, [favOnly, favPool]);
   const layoutClass = [
     'layout',
     selected ? 'has-detail' : '',
@@ -1067,8 +1637,15 @@ export default function ArcadeFinder() {
     useMemo 로 묶지 않으면 렌더마다 새 객체가 되어 등록이 무한히 반복됩니다.
   */
   const chatSearch = useMemo<ChatSearchApi>(
-    () => ({ onSearch: runSearch, extract, initialOrder: order }),
-    [runSearch, extract, order],
+    () => ({
+      onSearch: runSearch,
+      extract,
+      locate: locatePlace,
+      origin: getOrigin,
+      initialOrder: order,
+      ready: machinesLoaded && !loading,
+    }),
+    [runSearch, extract, locatePlace, getOrigin, order, machinesLoaded, loading],
   );
   useRegisterChatSearch(chatSearch);
 
@@ -1078,78 +1655,65 @@ export default function ArcadeFinder() {
 
   return (
     <div className={layoutClass}>
-      <aside className="sidebar" id="arcade-sidebar">
+      {/*
+        접기 손잡이. 지도(.map-pane) 안이 아니라 .layout 의 자식으로 둔다 —
+        좁은 화면에서 상세를 열면 지도가 display:none 이 되므로, 지도 안에
+        있으면 그때 손잡이도 같이 사라져서 접은 사이드바를 다시 열 수 없다.
+        **목록보다 앞에** 둔다 (F-1) — 뒤에 있으면 Tab 으로 목록 · 지도를 다 지나야 닿고,
+        펼친 뒤 다음 Tab 이 목록이 아니라 화면 밖으로 간다. 자리는 CSS(position:absolute)가 잡는다.
+      */}
+      <SidebarHandle open={sidebarOpen} onToggle={toggleSidebar} controls="arcade-sidebar" />
+
+      <aside className="sidebar" id="arcade-sidebar" aria-label="오락실 찾기 · 목록">
         <header className="brand">
           <h1>오락실 파인더</h1>
-          <p>내 주변 오락실 · 보유 기종 · 영업시간</p>
+          <p>내 주변 오락실 · 있는 게임 · 영업시간</p>
         </header>
 
         {mode.kind === 'list' ? (
           <>
             <section className="filters">
+              {/* Enter = 찾은 곳 모두 지도에 맞추기 · 지명이면 그 주변 (submitSearch 주석).
+                  검색어는 남는다. 한 곳으로 가는 건 목록 줄을 누를 때뿐이다. */}
               <input
+                {...search.inputProps}
                 className="search"
-                placeholder="오락실 이름 · 주소 · 지역(역/동/로) 검색"
+                placeholder="오락실 이름 · 동네 · 역 · 게임으로 찾기"
+                aria-label="오락실 찾기 — 이름, 동네, 역, 게임 이름을 쓰고 Enter"
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
-                onKeyDown={(e) => {
-                  // Enter = 첫 매치 지점 또는 지역으로 이동 (topMatch 주석).
-                  // 지도 앱들의 손버릇 그대로다.
-                  if (e.key === 'Enter') jumpBySearch();
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  // 직접 찾기 시작하면 즐겨찾기 모아 보기는 끈다 — 켜 둔 채면 검색이 안 먹는 것처럼 보인다
+                  if (favOnlyRaw) setFavOnly(false);
                 }}
               />
 
-              {isPlaceQuery(q) && (
+              {isPlaceQuery(q) && !interpActive && (
                 <button
                   type="button"
                   className="btn btn-sm place-jump"
                   disabled={placeBusy}
-                  onClick={jumpBySearch}
+                  onClick={() => void submitSearch(q)}
                 >
-                  {placeBusy
-                    ? '지역 찾는 중…'
-                    : topMatch
-                      ? `'${topMatch.name}' 위치로 이동`
-                      : `'${q.trim()}' 주변으로 지도 이동`}
+                  {placeBusy ? '찾는 중…' : `'${q.trim()}' 지도에서 찾기`}
                 </button>
               )}
               {placeNotice && <p className="notice">{placeNotice}</p>}
 
-              <div className="filter-row">
-                {follow ? (
-                  <button type="button" className="btn btn-on" onClick={stopFollow}>
-                    따라가는 중
-                  </button>
-                ) : (
-                  <button type="button" className="btn" onClick={startFollow}>
-                    내 위치
-                  </button>
-                )}
-                <select
-                  value={radiusKm}
-                  onChange={(e) => setRadiusKm(Number(e.target.value))}
-                  disabled={!origin}
-                >
-                  {/* 옆의 '해제' 버튼(기준점 제거)과 헷갈리지 않게 '전체' 로 쓴다 */}
-                  <option value={RADIUS_NONE}>반경 전체</option>
-                  {RADIUS_OPTIONS.map((r) => (
-                    <option key={r} value={r}>
-                      반경 {r}km
-                    </option>
-                  ))}
-                </select>
-                {origin && (
-                  <button type="button" className="btn btn-sm" onClick={clearCenter}>
-                    해제
-                  </button>
-                )}
-              </div>
+              {/* 위치를 아직 안 쓰는 동안 — 글자 있는 단추 (F-2). 지도 왼쪽 아래 과녁은 글자가 없어
+                  무슨 단추인지 몰랐다. 권한을 이미 허용했으면 처음부터 켜지므로 대개 안 보인다. */}
+              {!follow && (
+                <button type="button" className="btn btn-sm near-me" onClick={startFollow}>
+                  내 위치로 가까운 곳 보기
+                </button>
+              )}
 
+              {/* 여기 있던 '내 위치 · 반경 선택 · 위치 해제' 줄은 지웠다 (2026-10-01) — 지도 위의
+                  내 위치 단추(켜기 · 끄기 = 위치 해제)와 거리 칩(바꾸기 · 풀기)이 같은 일을 한다. */}
               <LocationStatusLine
                 follow={follow}
                 status={live.status}
                 accuracyM={live.accuracyM}
-                hasOrigin={origin !== null}
                 onGoToMyLocation={goToMyLocation}
               />
               {live.error && <p className="warn">{live.error}</p>}
@@ -1157,13 +1721,26 @@ export default function ArcadeFinder() {
               {/* 기종은 계속 늘어나는 목록이라 접히게 두면 사이드바 세로를 다 먹는다 —
                   한 줄로 두고 옆으로 민다 (components/ScrollStrip.tsx).
                   revealKey 는 주지 않는다: 여기는 **여러 개를 켜는** 줄이라, 칩 하나를
-                  켤 때마다 첫 번째 켜진 칩으로 끌려가면 방금 누른 자리를 잃는다. */}
+                  켤 때마다 첫 번째 켜진 칩으로 끌려가면 방금 누른 자리를 잃는다.
+                  맨 앞의 '★ 즐겨찾기' 는 담은 곳을 지도 범위와 상관없이 모아 본다 (F-20). */}
               <ScrollStrip className="chips" remeasureKey={machines.length}>
+                {favorites.canFavorite && (
+                  <button
+                    type="button"
+                    className={`chip chip-fav ${favOnly ? 'is-on' : ''}`}
+                    aria-pressed={favOnly}
+                    onClick={() => setFavOnly(!favOnly)}
+                    title="담아 둔 오락실만 모아 보기 (지도 범위와 상관없이)"
+                  >
+                    ★ 즐겨찾기
+                  </button>
+                )}
                 {machines.map((m) => (
                   <button
                     key={m.id}
                     type="button"
                     className={`chip ${machineIds.includes(m.id) ? 'is-on' : ''}`}
+                    aria-pressed={machineIds.includes(m.id)}
                     onClick={() => toggleMachineFilter(m.id)}
                     title={m.name}
                   >
@@ -1172,20 +1749,24 @@ export default function ArcadeFinder() {
                 ))}
               </ScrollStrip>
               {machineIds.length > 1 && (
-                <p className="muted small">선택한 기종을 모두 보유한 곳만 표시됩니다</p>
+                <p className="muted small">고른 게임이 모두 있는 곳만 보여 드려요</p>
               )}
             </section>
 
             <div className="list-head">
               <span className="muted small">{listCountLabel}</span>
-              {isAdmin ? (
+              {/*
+                버튼만 지우면 "왜 없지"가 된다. 자리에 이유를 남긴다 —
+                대신 이 화면에서 할 수 있는 일(제보)은 상세 패널에 그대로 있다.
+
+                → 2026-09-29 뒤집음: 할 수 없는 일은 보여 주지 않는다
+                  (docs/DESIGN-GUIDE.md §1-1). 일반 사용자에게 '관리자만' 은 할 일이
+                  아니라 벽으로 읽힌다. 관리자에게만 단추를 그리고, 나머지에게는 없다.
+              */}
+              {isAdmin && (
                 <button type="button" className="btn btn-primary btn-sm" onClick={startCreate}>
-                  + 오락실 등록
+                  오락실 추가하기
                 </button>
-              ) : (
-                // 버튼만 지우면 "왜 없지"가 된다. 자리에 이유를 남긴다 —
-                // 대신 이 화면에서 할 수 있는 일(제보)은 상세 패널에 그대로 있다.
-                <span className="muted small admin-hint">등록·수정은 관리자만</span>
               )}
             </div>
 
@@ -1194,7 +1775,7 @@ export default function ArcadeFinder() {
               <p className="warn pad" role="alert">
                 {listError}{' '}
                 <button type="button" className="btn btn-sm" onClick={() => void fetchArcades()}>
-                  다시 시도
+                  다시 불러오기
                 </button>
               </p>
             )}
@@ -1253,7 +1834,10 @@ export default function ArcadeFinder() {
           myLocation={follow ? live.coord : null}
           followCenter={follow}
           rankById={mode.kind === 'list' ? rankById : null}
+          focusMachineIds={machineIds}
           onViewportChange={setMapViewport}
+          initialView={initialMapView}
+          onViewChange={saveMapView}
         />
 
         {/* 지도 왼쪽 아래 플로팅 버튼. .map-pane 이 position:relative 라
@@ -1264,6 +1848,72 @@ export default function ArcadeFinder() {
           onStart={startFollow}
           onStop={stopFollow}
         />
+
+        {/*
+          지도 위 반경 칩 (내 위치 단추 바로 위) — 누르면 반경을 **바꾸거나**, 맨 끝의
+          '반경 탐색 해제' 로 끈다. 위치 추적은 그대로 둔다.
+          모바일은 목록을 접은 채 지도와 내 위치 단추만 보며 쓰는 게 기본이라 지도 위에 둔다
+          (2026-10-01). 처음엔 '반경 5km ✕' 단추였는데, 반경을 보여 주는 칩인지 끄는 단추인지
+          헷갈렸다. native select 라 휴대폰에서는 운영체제의 고르기 화면이 뜬다.
+          **기준점이 있으면 반경이 없어도 띄운다**('반경 없음 ▾') — 사이드바의 반경 선택 상자를
+          걷어 낸 뒤로는 이게 반경을 거는 유일한 곳이라, 감추면 지역 검색으로 옮긴 뒤나 반경을
+          푼 뒤에 다시 걸 방법이 없다.
+        */}
+        {mode.kind === 'list' && origin && (
+          <label className="radius-fab" title="검색 거리 — 바꾸거나 풀기">
+            <select
+              value={radiusKm}
+              onChange={(e) => setRadiusKm(Number(e.target.value))}
+              aria-label="검색 거리 바꾸기 · 풀기 (위치 따라가기는 그대로)"
+            >
+              {RADIUS_OPTIONS.map((r) => (
+                <option key={r} value={r}>
+                  {r}km 안
+                </option>
+              ))}
+              {/* 반경이 걸려 있으면 '끄는 동작', 없으면 칩에 보이는 '지금 상태' 로 읽혀야 한다 */}
+              <option value={RADIUS_NONE}>{radiusKm > 0 ? '거리 제한 풀기' : '거리 제한 없음'}</option>
+            </select>
+            {/* 눌러서 고르는 칸이라는 표시 (▾). 글자 위를 눌러도 select 가 받도록 클릭은 통과시킨다 */}
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                d="M6 9l6 6 6-6"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </label>
+        )}
+
+        {/*
+          지도 위 '선택 취소' (오른쪽 위). 선택을 풀 곳이 목록 줄의 '위치 찾기 취소' 뿐인데,
+          그 줄이 눈에 안 들어오는 화면에서만 띄운다 —
+            · 모바일(세로 스택): 선택한 줄을 맨 위로 끌어올리지 않아(ordered 주석) 목록을
+              한참 내려야 그 줄이 나온다. 지도 핀을 눌러 상세를 열었다 닫으면 더 그렇다
+            · 목록을 접었을 때: 줄 자체가 화면에 없다
+          왼쪽 위는 네이버 확대·축소, 아래는 내 위치 · 이동 막대 · 챗봇 자리다.
+        */}
+        {mode.kind === 'list' && selectedId !== null && (stacked || !sidebarOpen) && (
+          <button
+            type="button"
+            className="unselect-fab"
+            onClick={handleClearSelect}
+            aria-label="선택 취소 — 지도의 강조 표시를 꺼요"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                d="M6 6l12 12M18 6L6 18"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              />
+            </svg>
+            선택 취소
+          </button>
+        )}
 
         {showPerf && <MapPerfPanel />}
       </main>
@@ -1279,14 +1929,6 @@ export default function ArcadeFinder() {
           />
         </aside>
       )}
-
-      {/*
-        접기 손잡이. 지도(.map-pane) 안이 아니라 .layout 의 자식으로 둔다 —
-        좁은 화면에서 상세를 열면 지도가 display:none 이 되므로, 지도 안에
-        있으면 그때 손잡이도 같이 사라져서 접은 사이드바를 다시 열 수 없다.
-      */}
-      <SidebarHandle open={sidebarOpen} onToggle={toggleSidebar} controls="arcade-sidebar" />
-
     </div>
   );
 }
@@ -1328,13 +1970,24 @@ function listHint({
   if (truncated) {
     // 검색 중에는 화면 컷이 없으므로 "지도를 확대하라" 는 답이 아니다.
     return searching
-      ? `검색 결과가 많아 ${SIDEBAR_MAX_ITEMS}곳까지만 보여 줍니다. 검색어를 더 좁혀 보세요.`
-      : `화면 안에서 ${SIDEBAR_MAX_ITEMS}곳까지만 보여 줍니다. 지도를 확대하거나 검색·기종으로 걸러 보세요.`;
+      ? `검색 결과가 많아 ${SIDEBAR_MAX_ITEMS}곳까지만 보여 드려요. 검색어를 더 좁혀 보세요`
+      : `화면 안에서 ${SIDEBAR_MAX_ITEMS}곳까지만 보여 드려요. 지도를 확대하거나 게임을 골라 좁혀 보세요`;
   }
-  if (offscreen > 0) return `${offscreen}곳은 화면 밖에 있습니다.`;
-  if (!hasOrigin) return "'내 위치' 를 켜면 가까운 순으로 정리됩니다.";
-  if (!canFavorite) return '로그인하면 즐겨찾기한 곳이 목록 맨 위에 옵니다.';
+  if (offscreen > 0) return `${offscreen}곳은 화면 밖에 있어요. 지도를 축소하면 보여요`;
+  if (!hasOrigin) return "위쪽 '내 위치로 가까운 곳 보기' 를 누르면 가까운 순으로 보여 드려요";
+  if (!canFavorite) return '로그인하면 즐겨찾기한 곳을 목록 맨 위에 보여 드려요';
   return null;
+}
+
+/**
+ * 전체 목록에 더 최근 조회의 값을 덮는다 — 같은 id 는 `fresh` 쪽, 전체 목록에 없던 곳은
+ * 뒤에 붙인다 (페이지를 연 뒤 새로 생긴 오락실). 챗봇 탐색의 후보 풀용 (runSearch).
+ */
+function mergeById(all: readonly Arcade[], fresh: readonly Arcade[]): Arcade[] {
+  const byId = new Map(fresh.map((a) => [a.id, a]));
+  const merged = all.map((a) => byId.get(a.id) ?? a);
+  const known = new Set(all.map((a) => a.id));
+  return merged.concat(fresh.filter((a) => !known.has(a.id)));
 }
 
 /**
@@ -1344,39 +1997,77 @@ function listHint({
  * 통째로 사라지는데 화면에 뜨는 것은 "화면 안 0곳" 한 줄뿐이라, 크라우드소싱으로
  * 채워지는 중이라는 사실을 알 길이 없었다 (= 고장으로 읽힌다). 이유별로 다른 말을
  * 하고, 한 번에 할 수 있는 행동이 있으면 버튼으로 같이 준다.
+ *
+ * **걸린 조건을 이름으로 보여 주고 한 번에 푸는 버튼을 단다** (2026-10-26 베타 QA). 사볼을
+ * 켜 둔 채 내 위치를 눌러 반경 5km 가 조용히 걸리자, 목록은 "등록된 오락실이 없습니다"
+ * 라고만 했다 — 실제로는 조건 둘이 겹쳐 비었는데 무엇이 걸렸는지 어디에도 없었고, 기종은
+ * 칩을, 반경은 지도 아래 칩을 따로 찾아 꺼야 했다.
  */
 function listEmptyState({
   loading,
   searching,
+  query,
   offscreen,
   machineNames,
+  radiusKm,
   matchedTotal,
   onClearMachines,
+  onClearConditions,
 }: {
   loading: boolean;
   searching: boolean;
+  /** 지금 걸려 있는 검색어 (앞뒤 공백 없이). 빈 화면 문구에 그대로 불러 준다 */
+  query: string;
   /** 조건에는 맞지만 화면 밖에 있는 곳 수 */
   offscreen: number;
   /** 켜 둔 기종 필터 이름 (없으면 빈 배열) */
   machineNames: string[];
+  /** 목록을 실제로 자르고 있는 반경. 기준점이 없거나 검색 중이면 0 (걸려 있어도 안 자른다) */
+  radiusKm: number;
   /** 지금 조건으로 서버가 준 전체 수 — 화면 밖까지 포함 */
   matchedTotal: number;
   onClearMachines: () => void;
+  /** 기종 필터와 반경을 한꺼번에 푼다 */
+  onClearConditions: () => void;
 }): ReactNode {
   // 조회가 도는 동안에는 말하지 않는다 — 결과가 오기 전의 0은 0이 아니다.
   if (loading) return null;
 
+  const conditions = [...machineNames, ...(radiusKm > 0 ? [`${radiusKm}km 안`] : [])];
+  const conditionLine = conditions.length > 0 && (
+    <>
+      <p className="muted small">
+        걸린 조건 · <strong>{conditions.join(' · ')}</strong>
+      </p>
+      <button type="button" className="btn btn-sm" onClick={onClearConditions}>
+        조건 모두 풀기
+      </button>
+    </>
+  );
+
   // 이름·주소 검색이 전국에서 0곳. 다음 행동은 지도 조작이 아니라 지역 이동이다.
+  // 지역 이동 버튼은 지역처럼 보이는 검색어(isPlaceQuery)에만 뜨므로, 그때만 그 버튼을
+  // 가리키고 아니면 검색어를 줄이라고 한다 — 없는 버튼을 가리키지 않는다.
+  // 기종 필터는 검색에도 걸리므로(fetchArcades) 그게 이유일 수 있다 — 같이 보여 준다.
   if (searching) {
     return (
-      <p className="muted">
-        이름·주소가 맞는 오락실이 없습니다. 지역 이름이라면 위 버튼이 그 주변을 보여 줍니다.
-      </p>
+      <>
+        <p className="muted">
+          &apos;{query}&apos; 에 맞는 오락실이 없어요.{' '}
+          {isPlaceQuery(query)
+            ? 'Enter 를 누르면 그 동네 주변을 보여 드려요'
+            : '검색어를 줄이거나 지워 보세요'}
+        </p>
+        {conditionLine}
+      </>
     );
   }
 
   // 기종 필터가 전국에서 0곳 — 가장 자주 만나는 빈 화면이다.
-  if (machineNames.length > 0 && matchedTotal === 0) {
+  // 반경이 걸려 있으면 서버도 반경 안만 주므로(fetchArcades) matchedTotal 0 은 "근처에 0곳" 이지
+  // "전국에 0곳" 이 아니다. 그때 "보유 오락실이 아직 없습니다" 라고 하면 거짓말이 된다
+  // (2026-10-26 베타 QA — 강남역 · 사볼 · 반경 1km 에서 실제로 그렇게 떴다).
+  if (machineNames.length > 0 && matchedTotal === 0 && radiusKm === 0) {
     // 이름 뒤에 곧바로 조사를 붙이지 않는다 — '펌프가' / '츄니즘이' 처럼 받침에 따라
     // 달라지고, IIDX·DDR 같은 영문 표기는 규칙이 아예 서지 않는다. 뒤에 명사(오락실)를
     // 두면 조사가 그쪽에 붙어 어떤 이름이 와도 문장이 맞는다.
@@ -1384,14 +2075,14 @@ function listEmptyState({
     return (
       <>
         <p className="muted">
-          <strong>{names}</strong> 보유 오락실이 아직 없습니다.
+          <strong>{names}</strong> 있는 오락실을 아직 아무도 알려 주지 않았어요
         </p>
         <p className="muted small">
-          보유 기종은 다녀온 사람들의 제보로 채워집니다. 오락실을 열고 “이 게임 있어요” 를
-          눌러 주시면 가장 먼저 등록됩니다.
+          게임 목록은 다녀온 사람들이 알려 줘서 채워져요. 가 본 곳이 있다면 오락실을 열고
+          “이 게임 있어요 알리기” 를 눌러 주세요
         </p>
         <button type="button" className="btn btn-sm" onClick={onClearMachines}>
-          기종 필터 끄기
+          고른 게임 풀기
         </button>
       </>
     );
@@ -1400,14 +2091,28 @@ function listEmptyState({
   // 조건에 맞는 곳은 있는데 지금 화면에 없다 — 가장 헷갈리는 상태다.
   if (offscreen > 0) {
     return (
-      <p className="muted">
-        조건에 맞는 {offscreen}곳이 지금 화면 밖에 있습니다. 지도를 옮기거나 축소해 보세요.
-      </p>
+      <>
+        <p className="muted">
+          조건에 맞는 {offscreen}곳이 화면 밖에 있어요. 지도를 옮기거나 축소해 보세요
+        </p>
+        {conditionLine}
+      </>
+    );
+  }
+
+  // 조건 안에는 한 곳도 없다 — 대개 거리가 이유다. "등록된 오락실이 없다" 고 하면
+  // 이 동네에 오락실이 없는 것으로 읽힌다.
+  if (conditions.length > 0) {
+    return (
+      <>
+        <p className="muted">걸린 조건에 맞는 오락실이 이 근처에 없어요. 조건을 풀어 보세요</p>
+        {conditionLine}
+      </>
     );
   }
 
   // 필터도 검색도 없이 이 화면에 아무것도 없는 경우 (바다 한가운데 등).
-  return <p className="muted">이 화면에는 등록된 오락실이 없습니다. 지도를 옮기거나 축소해 보세요.</p>;
+  return <p className="muted">이 화면에는 오락실이 없어요. 지도를 옮기거나 축소해 보세요</p>;
 }
 
 /**
@@ -1421,18 +2126,16 @@ function LocationStatusLine({
   follow,
   status,
   accuracyM,
-  hasOrigin,
   onGoToMyLocation,
 }: {
   follow: boolean;
   status: ReturnType<typeof useLiveLocation>['status'];
   accuracyM: number | null;
-  hasOrigin: boolean;
   /** 추적 중인 좌표로 지도를 되돌린다 (추적 중일 때만 버튼이 붙는다) */
   onGoToMyLocation: () => void;
 }) {
   if (follow && status === 'locating') {
-    return <p className="muted small">위치 확인 중…</p>;
+    return <p className="muted small">내 위치를 찾는 중…</p>;
   }
   if (follow && status === 'tracking') {
     return (
@@ -1441,13 +2144,13 @@ function LocationStatusLine({
         {accuracyM !== null && ` · 오차 ${formatDistance(accuracyM / 1000)}`}
         {/* 지도를 끌고 나갔다가 되돌아올 문 — 다음 GPS 좌표를 기다리지 않는다 */}
         <button type="button" className="btn btn-sm loc-go" onClick={onGoToMyLocation}>
-          내 위치로 이동
+          내 위치로 가기
         </button>
       </p>
     );
   }
-  if (!follow && hasOrigin) {
-    return <p className="muted small">마지막 위치를 기준점으로 쓰고 있습니다</p>;
-  }
+  // '마지막 위치를 기준점으로 쓰고 있습니다' 줄은 지웠다 — 추적을 끄면 기준점까지 지우므로
+  // (stopFollow) 그 상태가 더는 없다. 추적 없이 남는 기준점은 지역 검색 · 지점 이동 것이고,
+  // 그건 위의 "○○ 주변을 보는 중" 안내가 이미 말한다.
   return null;
 }

@@ -5,6 +5,7 @@ import Link from 'next/link';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  isPostSort,
   POPULAR_MIN_LIKES,
   POSTS_PAGE_SIZE,
   type Board,
@@ -13,8 +14,11 @@ import {
   type PostSort,
   type PostSummary,
 } from '@/lib/board-types';
+import { buildCommunityUrl, parseCommunityUrl, type CommunityTarget } from '@/app/community/community-url';
 import { forgetPost, prefetchPost } from '@/lib/post-cache';
 import { usePlayerId } from '@/lib/use-player';
+import { useSearchEnter } from '@/lib/use-search-enter';
+import { savedNumber, savedString, useSessionSnapshot } from '@/lib/use-session-snapshot';
 import GameTabs from './GameTabs';
 import Pagination from './Pagination';
 import ScrollStrip from './ScrollStrip';
@@ -31,7 +35,7 @@ import PostDetailView from './PostDetailView';
 */
 const PostForm = dynamic(() => import('./PostForm'), {
   ssr: false,
-  loading: () => <p className="muted pad">글쓰기 준비 중…</p>,
+  loading: () => <p className="muted pad">글쓰기 화면을 여는 중…</p>,
 });
 import PostList from './PostList';
 
@@ -89,7 +93,7 @@ export default function CommunityView() {
   const [view, setView] = useState<View>({ kind: 'list' });
 
   /**
-   * 상세/글쓰기로 들어갈 때마다 히스토리를 한 칸 쌓는다 (URL 은 그대로, 상태만).
+   * 상세/글쓰기로 들어갈 때마다 히스토리를 한 칸 쌓는다 — 주소도 함께(`?post=24` · `?write=1`, 아래 urlForView).
    * 그래서 브라우저 뒤로/앞으로가 오락실 파인더로 나가는 대신 이 화면 안의
    * 해당 단계로 오간다 — 탭·말머리·정렬은 그대로 list 로 setView 하는 것뿐이라
    * 건드리지 않은 채 남아 있다.
@@ -108,6 +112,10 @@ export default function CommunityView() {
    */
   const viewsRef = useRef<View[]>([{ kind: 'list' }]);
   const idxRef = useRef(0);
+  /** 주소에 목록 조건이 있었나 — 있으면 sessionStorage 되살리기보다 주소가 이긴다 (링크로 받은 화면) */
+  const urlHadList = useRef(false);
+  /** `?write=1` 로 들어왔는데 아직 로그인 확인 전 — 확인되면 글쓰기를 연다 */
+  const pendingWrite = useRef(false);
 
   const navigate = (next: View) => {
     const nextIdx = idxRef.current + 1;
@@ -116,7 +124,8 @@ export default function CommunityView() {
     viewsRef.current = viewsRef.current.slice(0, nextIdx);
     viewsRef.current[nextIdx] = next;
     idxRef.current = nextIdx;
-    window.history.pushState({ __idx: nextIdx }, '');
+    pendingWrite.current = false;
+    window.history.pushState({ __idx: nextIdx }, '', urlForView(next));
     setView(next);
   };
 
@@ -128,33 +137,50 @@ export default function CommunityView() {
   };
 
   /**
-   * `/community?post=3` 으로 들어오면 그 글을 열어 둔 채로 시작한다 (홈 소식 배너가
-   * 이 주소로 보낸다).
+   * 주소에서 시작 상태를 읽는다 — `/community?game=3&q=발판&post=24` (app/community/community-url.ts).
    *
-   * 칸을 **쌓지 않고 0번 칸을 갈아끼운다**. 딥링크로 들어온 사람의 첫 칸이므로,
-   * 쌓아 두면 뒤로가기 한 번이 빈 목록으로 갔다가 다시 나가야 사이트를 벗어난다 —
-   * 눌린 횟수와 히스토리 깊이가 어긋난다 (ArcadeFinder 의 ?arcade=<id> 와 같은 규칙).
+   * 글(`?post=`)은 칸을 **쌓지 않고 지금 칸을 갈아끼운다**. 링크로 들어온 사람의 첫 칸이므로, 쌓아 두면
+   * 뒤로가기 한 번이 빈 목록으로 갔다가 다시 나가야 사이트를 벗어난다 (ArcadeFinder 의 ?arcade=<id> 와 같은 규칙).
    *
-   * 열고 나서 주소에서 지운다. 이 화면은 상세 상태를 주소에 계속 반영하지 않으므로
-   * (pushState 의 __idx 로만 관리한다) 남겨 두면 목록으로 돌아간 뒤에도 주소가
-   * `?post=3` 이라고 말하고, 새로고침하면 다시 그 글이 열린다.
+   * 2026-11-20 전에는 열고 나서 주소에서 `post` 를 지웠다 — 상세 상태를 주소에 반영하지 않던 때라 남겨
+   * 두면 목록으로 돌아간 뒤에도 주소가 `?post=3` 이었기 때문이다. 이제 주소가 늘 지금 화면을 말하므로
+   * 그대로 둔다 (UX 시험 C-1: 관리자 '원문 보기' 로 연 글의 주소가 /community 로 바뀌었다).
    *
-   * summary 없이 postId 만 넘긴다 — 상세가 알아서 받아 온다. 목록에서 누른 경우와
-   * 달리 미리 들고 있는 요약이 없다.
+   * 새로고침하면 이 컴포넌트의 칸 목록(viewsRef)은 비지만 브라우저 기록의 `__idx` 는 남는다 — 지금 칸
+   * 번호를 기록에서 이어받고, 모르는 칸으로 돌아가면 popstate 가 그 칸의 주소로 화면을 다시 만든다.
+   *
+   * summary 없이 postId 만 넘긴다 — 상세가 알아서 받아 온다.
    */
   useEffect(() => {
-    const raw = new URLSearchParams(window.location.search).get('post');
-    if (raw === null) return;
-    const postId = Number(raw);
-    if (!Number.isInteger(postId) || postId <= 0) return;
+    const { list, hasList, target } = parseCommunityUrl(window.location.search);
+    urlHadList.current = hasList;
+    if (list.machineId !== undefined) setMachineId(list.machineId);
+    if (list.category !== undefined) setCategory(list.category);
+    if (list.sort !== undefined) setSort(list.sort);
+    if (list.q !== undefined) {
+      setQ(list.q);
+      setDebouncedQ(list.q);
+    }
+    if (list.page !== undefined) setPage(list.page);
 
-    replaceCurrent({ kind: 'detail', postId });
-    const url = new URL(window.location.href);
-    url.searchParams.delete('post');
-    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}`);
+    const st = window.history.state as { __idx?: unknown } | null;
+    const idx = st && typeof st.__idx === 'number' ? st.__idx : 0;
+    idxRef.current = idx;
+    const first: View = target.kind === 'detail' ? { kind: 'detail', postId: target.postId } : { kind: 'list' };
+    viewsRef.current = [];
+    viewsRef.current[idx] = first;
+    if (first.kind !== 'list') setView(first);
+    if (target.kind === 'write') pendingWrite.current = true;
     // 첫 마운트에서 한 번만 — 그 뒤의 이동은 navigate/goBack 이 맡는다.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** `?write=1` — 로그인이 확인되면 글쓰기를 연다. 비로그인이면 목록에 머문다 */
+  useEffect(() => {
+    if (!pendingWrite.current || playerId === null) return;
+    pendingWrite.current = false;
+    replaceCurrent({ kind: 'form', post: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerId]);
 
   /** 인앱 '뒤로가기'/'취소' 버튼도 브라우저 뒤로가기와 같은 한 걸음이어야
    *  history 깊이가 눈에 보이는 이동 횟수와 어긋나지 않는다. */
@@ -217,12 +243,47 @@ export default function CommunityView() {
    *
    * 뜨고 있는 타이머는 굳이 끄지 않는다. 300ms 뒤에 같은 값으로 한 번 더
    * 불리지만 값이 같으면 React 가 리렌더를 건너뛴다.
+   *
+   * 값은 입력칸에서 바로 받는다 — 한글 조합 중에 누른 엔터면 확정된 마지막 글자가
+   * 아직 q 에 없을 수 있다 (lib/use-search-enter.ts).
    */
-  const submitSearch = () => {
-    setDebouncedQ(q);
+  const submitSearch = (value: string) => {
+    setQ(value);
+    setDebouncedQ(value);
     setPage(1);
     searchStarted.current = true;
   };
+  const search = useSearchEnter(submitSearch);
+
+  /*
+   * 새로고침해도 보던 목록으로 — 게임 탭 · 말머리 · 정렬 · 검색어 · 페이지 (lib/use-session-snapshot.ts).
+   * 열어 둔 글은 주소(?post=)가 따로 맡는다.
+   *
+   * 검색어는 조회에 쓰인 값(debouncedQ)을 적고, 되살릴 때 두 값을 함께 넣어 300ms 를 기다리지 않는다.
+   * 페이지가 1로 끌려가지 않는 이유: 위 디바운스 타이머는 화면이 열린 첫 실행에서는 페이지를
+   * 건드리지 않고(searchStarted), 탭 · 말머리의 resetPaging 은 누를 때만 불린다.
+   */
+  useSessionSnapshot(
+    'community:list',
+    { machineId, category, sort, q: debouncedQ, page },
+    (saved) => {
+      if (urlHadList.current) return;
+      if (saved.machineId === null || Number.isInteger(saved.machineId)) {
+        setMachineId(saved.machineId as number | null);
+      }
+      if (saved.category === null || typeof saved.category === 'string') {
+        setCategory(saved.category as string | null);
+      }
+      if (typeof saved.sort === 'string' && isPostSort(saved.sort)) setSort(saved.sort);
+      const savedQ = savedString(saved.q);
+      if (savedQ) {
+        setQ(savedQ);
+        setDebouncedQ(savedQ);
+      }
+      const savedPage = savedNumber(saved.page);
+      if (savedPage !== undefined && Number.isInteger(savedPage) && savedPage >= 1) setPage(savedPage);
+    },
+  );
 
   /**
    * 지우기 — 화면의 값과 조회에 쓰인 값을 함께 비우고 1페이지로 돌린다.
@@ -243,7 +304,31 @@ export default function CommunityView() {
    */
   const term = debouncedQ.trim();
 
+  /** 지금 목록 조건 — 주소를 만들 때 쓴다 */
+  const listState = { machineId, category, sort, q: term, page };
+  const targetOf = (v: View): CommunityTarget =>
+    v.kind === 'detail'
+      ? { kind: 'detail', postId: v.postId }
+      : v.kind === 'form'
+        ? // 고치는 글은 그 글의 주소로 둔다 — 새로고침하면 글이 열리고, '수정' 을 다시 누르면 임시 저장을 권한다
+          v.post
+          ? { kind: 'detail', postId: v.post.id }
+          : { kind: 'write' }
+        : { kind: 'list' };
+  const urlForView = (v: View) => buildCommunityUrl(listState, targetOf(v));
+
+  /** popstate 핸들러가 지금 로그인한 사람을 보게 */
+  const playerIdRef = useRef(playerId);
+  playerIdRef.current = playerId;
+
+  /**
+   * 조회 순번 — 늦게 도착한 **옛 조건의** 응답이 최신 목록을 덮어쓰지 않게 한다 (ArcadeFinder 의
+   * reqSeq 와 같다). 새로고침 뒤 되살리기(아래 useSessionSnapshot)는 화면이 열리며 나간 기본값
+   * 조회와 되살린 조건의 조회를 거의 동시에 보내므로, 이게 없으면 둘 중 늦게 온 쪽이 이긴다.
+   */
+  const loadSeq = useRef(0);
   const loadPosts = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -257,8 +342,9 @@ export default function CommunityView() {
 
       const res = await fetch(`/api/posts?${params}`);
       const data = await res.json().catch(() => ({}));
+      if (seq !== loadSeq.current) return;
       if (!res.ok) {
-        setLoadError(data.error ?? `글 목록을 불러오지 못했습니다 (${res.status})`);
+        setLoadError(data.error ?? '글 목록을 불러오지 못했어요.');
         return;
       }
       setLoadError(null);
@@ -280,9 +366,9 @@ export default function CommunityView() {
       setPosts(list);
       setTotal(count);
     } catch {
-      setLoadError('네트워크에 연결하지 못했습니다');
+      if (seq === loadSeq.current) setLoadError('연결이 잠깐 끊겼어요. 다시 시도해 주세요');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
     // playerId 는 요청에 쓰이지 않지만 의존성에는 남깁니다 — 내 추천 여부를
     // 서버가 세션에서 읽으므로 로그인한 사람이 바뀌면 응답도 달라집니다
@@ -298,13 +384,82 @@ export default function CommunityView() {
       const idx =
         e.state && typeof e.state.__idx === 'number' ? (e.state.__idx as number) : 0;
       idxRef.current = idx;
-      const next = viewsRef.current[idx] ?? { kind: 'list' };
+      let next = viewsRef.current[idx];
+      if (!next) {
+        // 새로고침 전에 쌓인 칸 — 그 칸의 주소로 화면을 다시 만든다
+        const { list, target } = parseCommunityUrl(window.location.search);
+        setMachineId(list.machineId ?? null);
+        setCategory(list.category ?? null);
+        setSort(list.sort ?? 'recent');
+        setQ(list.q ?? '');
+        setDebouncedQ(list.q ?? '');
+        setPage(list.page ?? 1);
+        next =
+          target.kind === 'detail'
+            ? { kind: 'detail', postId: target.postId }
+            : target.kind === 'write' && playerIdRef.current !== null
+              ? { kind: 'form', post: null }
+              : { kind: 'list' };
+        viewsRef.current[idx] = next;
+      }
       setView(next);
       if (next.kind === 'list') void loadPosts(); // 추천·댓글 수가 바뀌었을 수 있다
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [loadPosts]);
+
+  /**
+   * 주소를 지금 화면에 맞춘다 — 목록 조건이 바뀌면 지금 칸의 주소만 고쳐 적는다(replaceState).
+   * 탭 · 검색어마다 칸을 쌓으면 뒤로가기를 수십 번 눌러야 커뮤니티를 벗어난다.
+   *
+   * 첫 실행은 건너뛴다 — 그때 state 는 주소를 읽기 전의 기본값이라, 적으면 들어온 주소(`?post=24`)를
+   * 한 번 지웠다 되살리게 된다. 주소에서 읽은 값이 들어오는 다음 렌더부터 적는다.
+   */
+  const syncReady = useRef(false);
+  useEffect(() => {
+    if (!syncReady.current) {
+      syncReady.current = true;
+      return;
+    }
+    const url = urlForView(view);
+    if (url !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(window.history.state, '', url);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, machineId, category, sort, term, page]);
+
+  /**
+   * 초점 돌려주기 (UX 시험 C-3) — 글에서 목록으로 돌아오면 읽던 글의 제목 링크로, 글쓰기를 취소하면
+   * '글쓰기' 단추로. 예전에는 body 로 떨어져 키보드 사용자가 목록 맨 위부터 다시 Tab 을 눌렀다.
+   * 그 글이 목록에 없으면(지운 글) 커뮤니티 제목으로 둔다.
+   */
+  const prevViewRef = useRef<View>(view);
+  const returnFocusTo = useRef<number | 'write' | null>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const writeBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const prev = prevViewRef.current;
+    prevViewRef.current = view;
+    if (view.kind !== 'list' || prev === view) return;
+    if (prev.kind === 'detail') returnFocusTo.current = prev.postId;
+    else if (prev.kind === 'form') returnFocusTo.current = prev.post ? prev.post.id : 'write';
+  }, [view]);
+  useEffect(() => {
+    const target = returnFocusTo.current;
+    if (target === null || view.kind !== 'list') return;
+    const el =
+      target === 'write'
+        ? (writeBtnRef.current ?? headingRef.current)
+        : document.querySelector<HTMLElement>(`[data-post-link="${target}"]`);
+    if (el) {
+      returnFocusTo.current = null;
+      el.focus();
+    } else if (!loading) {
+      returnFocusTo.current = null;
+      headingRef.current?.focus();
+    }
+  }, [view, posts, notices, loading]);
 
   /** 탭·말머리·정렬을 바꾸면 1페이지부터 다시 본다 */
   const resetPaging = () => setPage(1);
@@ -347,6 +502,9 @@ export default function CommunityView() {
       .then((d) => setBoards(d.boards as Board[]))
       .catch(() => undefined);
   };
+
+  /** 글 제목 링크의 주소 — 새 탭으로 열거나 복사해도 그 글이 열린다 (C-1) */
+  const postHref = (postId: number) => buildCommunityUrl(listState, { kind: 'detail', postId });
 
   if (view.kind === 'form') {
     return (
@@ -400,10 +558,10 @@ export default function CommunityView() {
     <div className="board-page">
       <header className="board-head">
         <div>
-          <h1>커뮤니티</h1>
-          <p className="muted small">
-            리듬게임별 게시판입니다. 오락실 정보 · 공략 · 질문을 게임 단위로 모읍니다.
-          </p>
+          <h1 ref={headingRef} tabIndex={-1} className="board-title">
+            커뮤니티
+          </h1>
+          <p className="muted small">오락실 정보 · 공략 · 질문을 게임별로 모아 봐요.</p>
         </div>
         {/*
           비로그인에는 **비활성 버튼 대신 로그인 링크**를 둔다. 예전에는 회색으로
@@ -413,6 +571,7 @@ export default function CommunityView() {
         */}
         {playerId ? (
           <button
+            ref={writeBtnRef}
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => navigate({ kind: 'form', post: null })}
@@ -443,22 +602,32 @@ export default function CommunityView() {
           맞다. 말머리·정렬 줄과 한 줄에 합치지 않는 이유: 말머리 칩이 기종
           수만큼 늘어나는 줄이라, 거기에 입력창을 끼우면 좁은 화면에서 검색창이
           칩 사이 어딘가로 밀려간다. */}
-      {/* <form> 인 이유는 엔터다 (components/LiveFeed.tsx 의 같은 줄 주석 참고) */}
-      <form className="list-search" onSubmit={(e) => { e.preventDefault(); submitSearch(); }}>
+      {/* 엔터는 useSearchEnter 가, 검색 버튼은 form 이 받는다
+          (components/LiveFeed.tsx 의 같은 줄 주석 참고) */}
+      <form className="list-search" onSubmit={(e) => { e.preventDefault(); search.submit(); }}>
         <input
+          {...search.inputProps}
           className="search"
           type="search"
           aria-label="글 검색"
-          placeholder="제목 · 본문 검색"
+          placeholder="제목 · 본문에서 찾기"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
-        <button type="submit" className="btn btn-sm btn-primary">
+        {/* 이 화면의 주 버튼은 '글쓰기' 하나다 — 검색은 같은 무게의 보조 단추 (DESIGN-GUIDE §1-2).
+            /live 도 같은 모양으로 맞춘다 (app/globals.css .list-search — 두 화면의 검색 줄은 같아야 한다). */}
+        <button type="submit" className="btn btn-sm">
           검색
         </button>
         {/* 값이 없을 때 감추지 않고 끄는 이유는 아래 건수 칸과 같다 — 나타나고
             사라지면 그 칸이 밀려서 글자를 치는 중에 줄이 흔들린다. */}
-        <button type="button" className="btn btn-sm" disabled={q === ''} onClick={clearSearch}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={q === ''}
+          aria-label="검색어 지우기"
+          onClick={clearSearch}
+        >
           지우기
         </button>
         {/* 몇 건인지는 검색 중에만 뜻이 있다 — 평소의 전체 글 수는 페이지
@@ -511,12 +680,17 @@ export default function CommunityView() {
         {/* 인기글은 말머리와 다른 축(정렬)이라 같은 줄 오른쪽 끝에 따로 세운다.
             누르면 인기순, 다시 누르면 기본값인 최신순 — 정렬 버튼이 이것뿐이므로
             최신순으로 돌아갈 길도 이 버튼이 겸한다.
-            기준(추천 N개)은 눌러 보기 전에는 알 수 없으므로 title 로 미리 알린다. */}
+            기준(추천 N개)은 눌러 보기 전에는 알 수 없으므로 title 로 미리 알린다.
+            title 은 지금 상태가 아니라 누르면 일어날 일을 적는다 (DESIGN-GUIDE §3-6). */}
         <button
           type="button"
           className={sort === 'popular' ? 'board-sort is-on' : 'board-sort'}
           aria-pressed={sort === 'popular'}
-          title={`추천 ${POPULAR_MIN_LIKES}개 이상 받은 글만`}
+          title={
+            sort === 'popular'
+              ? '모든 글을 최신순으로 보기'
+              : `추천 ${POPULAR_MIN_LIKES}개 이상 받은 글만 보기`
+          }
           onClick={() => {
             setSort(sort === 'popular' ? 'recent' : 'popular');
             resetPaging();
@@ -527,9 +701,13 @@ export default function CommunityView() {
       </div>
 
       <div ref={listTopRef} />
+      {/* 막힌 화면에는 풀어 줄 단추를 둔다 (DESIGN-GUIDE §1-3 · 서열표의 같은 줄) */}
       {loadError && (
         <p className="warn pad" role="alert">
-          {loadError}
+          {loadError}{' '}
+          <button type="button" className="btn btn-sm" onClick={() => void loadPosts()}>
+            다시 불러오기
+          </button>
         </p>
       )}
       <PostList
@@ -540,10 +718,11 @@ export default function CommunityView() {
         /* '전체' 탭에서만 어느 게임 글인지 보여준다 — 게임 탭에서는 전부 같은 값이라 잡음이다 */
         showGame={machineId === null}
         popularOnly={sort === 'popular'}
-        /* 목록이 비었을 때 "첫 글을 남겨 보세요" 가 아니라 "검색 결과가 없습니다"
+        /* 목록이 비었을 때 "첫 글을 올려 주세요" 가 아니라 "찾는 글이 없어요"
            라고 해야 한다 — 글은 있고, 찾는 말이 없을 뿐이다 */
         searching={term !== ''}
         onOpen={openPost}
+        postHref={postHref}
         onPrefetch={prefetchPostDetail}
       />
 

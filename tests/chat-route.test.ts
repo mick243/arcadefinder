@@ -52,10 +52,12 @@ vi.mock('@/lib/chat-tools', () => ({
   searchArcades: vi.fn(async () => ({ rows: [] })),
   searchReports: vi.fn(async () => ({ rows: [] })),
   searchPosts: vi.fn(async (args: unknown) => ({ echo: args, rows: [{ title: '펌프 후기' }] })),
+  searchCharts: vi.fn(async (args: unknown) => ({ echo: args, songs: [] })),
 }));
 
 /** 스텁이 받은 요청 본문 — 테스트마다 비웁니다 */
 let received: any[] = [];
+let receivedUrls: string[] = [];
 /** 다음 응답으로 내보낼 candidate 들 (요청당 하나씩 꺼내 씁니다) */
 let queue: unknown[] = [];
 
@@ -76,8 +78,17 @@ beforeAll(async () => {
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
       received.push(JSON.parse(raw || '{}'));
+      receivedUrls.push(req.url ?? '');
+      const next = queue.shift() ?? textCandidate('빈 응답');
+      // { __status } 를 넣으면 그 상태로 거절합니다 — 실패 원인별 응답을 보기 위해서
+      if (next && typeof next === 'object' && '__status' in next) {
+        const status = (next as { __status: number }).__status;
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: status, message: `stub ${status}`, status: 'STUB' } }));
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ candidates: [queue.shift() ?? textCandidate('빈 응답')] }));
+      res.end(JSON.stringify({ candidates: [next] }));
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -110,13 +121,17 @@ function callCandidate(name: string, args: Record<string, unknown>) {
 
 const cookie = `${SESSION_COOKIE}=${createSessionToken(42, 0)}`;
 
-async function post(turns: { role: string; text: string }[], signedIn = true) {
+async function post(
+  turns: { role: string; text: string }[],
+  signedIn = true,
+  extra: Record<string, unknown> = {},
+) {
   received = [];
   const res = await POST(
     new Request('http://localhost/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(signedIn ? { cookie } : {}) },
-      body: JSON.stringify({ turns }),
+      body: JSON.stringify({ turns, ...extra }),
     }),
   );
   return { status: res.status, json: (await res.json()) as any };
@@ -153,7 +168,57 @@ describe('POST /api/chat', () => {
     process.env.GEMINI_API_KEY = saved;
   });
 
+  it('모델은 공통 계층의 기본값(3.5-flash-lite)이고 GEMINI_MODEL 로 바꿀 수 있다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    receivedUrls = [];
+    queue = [textCandidate('답')];
+    await post([{ role: 'user', text: '안녕' }]);
+    expect(receivedUrls[0]).toContain('/models/gemini-3.5-flash-lite:generateContent');
 
+    process.env.GEMINI_MODEL = 'gemini-3.8-flash';
+    try {
+      receivedUrls = [];
+      queue = [textCandidate('답')];
+      await post([{ role: 'user', text: '안녕' }]);
+      expect(receivedUrls[0]).toContain('/models/gemini-3.8-flash:generateContent');
+    } finally {
+      delete process.env.GEMINI_MODEL;
+    }
+  });
+
+  it('크레딧이 바닥나면(402) 500 이 아니라 502 와 다시 시도 안내 (R32)', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [{ __status: 402 }];
+    const { status, json } = await post([{ role: 'user', text: '안녕' }]);
+    expect(status).toBe(502);
+    expect(json.error).toContain('다시 시도');
+    // 키 · 모델 이름 같은 내부 사정은 화면에 내지 않습니다
+    expect(json.error).not.toMatch(/크레딧|GEMINI|gemini/);
+  });
+
+  it('모델 한도(429)는 429 로 돌려준다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [{ __status: 429 }];
+    const { status } = await post([{ role: 'user', text: '안녕' }]);
+    expect(status).toBe(429);
+  });
+
+  it('모델 요청마다 시간 제한을 건다 (R29) — 걸리면 504', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    const gemini = await import('@/lib/gemini');
+    const spy = vi.spyOn(gemini, 'geminiTimeout').mockImplementation(() => AbortSignal.abort(new DOMException('t', 'TimeoutError')));
+    try {
+      queue = [textCandidate('답')];
+      const { status, json } = await post([{ role: 'user', text: '안녕' }]);
+      expect(spy).toHaveBeenCalled();
+      expect(spy.mock.calls[0][0]).toBeLessThanOrEqual(gemini.GEMINI_TIMEOUT_MS.chatStep);
+      expect(status).toBe(504);
+      expect(json.error).toContain('오래');
+    } finally {
+      spy.mockRestore();
+      queue = [];
+    }
+  });
 
   /**
    * 시스템 프롬프트에 실린 **규칙**을 봅니다.
@@ -221,6 +286,7 @@ describe('POST /api/chat', () => {
       'search_arcades',
       'search_reports',
       'search_posts',
+      'search_charts',
     ]);
   });
 
@@ -313,7 +379,152 @@ describe('POST /api/chat', () => {
     const { status, json } = await post([{ role: 'user', text: '...' }]);
 
     expect(status).toBe(200);
-    expect(json.text).toBe('이 질문에는 답할 수 없습니다.');
+    expect(json.text).toBe('이 질문에는 답할 수 없어요. 다른 말로 다시 물어봐 주세요.');
+  });
+
+  it('빈 답이면 알아듣지 못했다고 표시해 화면이 예시를 붙이게 한다 (UX 시험 B-4)', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [textCandidate('')];
+
+    const { status, json } = await post([{ role: 'user', text: '음' }]);
+
+    expect(status).toBe(200);
+    expect(json.unclear).toBe(true);
+    expect(json.text).toContain('홍대 사볼');
+  });
+
+  /**
+   * 토큰 상한 (lib/chat-budget.ts, 2026-09-28). 대화 전체를 왕복마다 다시 싣던 때는 24턴 × 4,000자
+   * 대화에서 질문 하나가 모델로 858,396자를 보냈습니다.
+   */
+  it('긴 대화는 최근 것부터 상한까지만 싣고, 뺀 것을 알린다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [textCandidate('답')];
+    // 사용자 말로 끝나는 23턴 × 4,000자 — 입력 검증을 통과하는 가장 긴 모양에 가깝다
+    const turns = Array.from({ length: 23 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', text: '가'.repeat(4000) }));
+
+    await post(turns);
+
+    const sent = received[0].contents as { role: string; parts: { text: string }[] }[];
+    const chars = sent.reduce((n, c) => n + c.parts[0]!.text.length, 0);
+    expect(sent.length).toBeLessThan(24);
+    expect(chars).toBeLessThanOrEqual(12_000 + 40);
+    expect(sent[0]!.role).toBe('user');
+    expect(sent[0]!.parts[0]!.text).toMatch(/^\[앞선 대화 \d+개는 길이 제한으로 생략했습니다\]/);
+  });
+
+  it('도구 결과가 누적 상한을 넘으면 다음 왕복에서 도구를 막아 말로 끝낸다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    const tools = await import('@/lib/chat-tools');
+    vi.mocked(tools.searchPosts).mockResolvedValue({ big: 'x'.repeat(7000) });
+    try {
+      queue = [
+        callCandidate('search_posts', { query: '1' }),
+        callCandidate('search_posts', { query: '2' }),
+        textCandidate('찾은 데까지'),
+      ];
+      const { json } = await post([{ role: 'user', text: '다 찾아줘' }]);
+
+      // 두 번 받은 결과가 14,000자를 넘겨 세 번째 요청은 함수 호출이 막혀 있다 (왕복 상한 8 전에)
+      expect(received).toHaveLength(3);
+      expect(received[1].toolConfig.functionCallingConfig).toBeUndefined();
+      expect(received[2].toolConfig.functionCallingConfig.mode).toBe('NONE');
+      expect(json.text).toBe('찾은 데까지');
+    } finally {
+      vi.mocked(tools.searchPosts).mockImplementation(async (args: unknown) => ({ echo: args, rows: [{ title: '펌프 후기' }] }));
+    }
+  });
+
+  it('도구 선언은 넷 모두 쪽 번호(page)를 받고, 채보 도구가 있다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [textCandidate('답')];
+    await post([{ role: 'user', text: '안녕' }]);
+    const decls = received[0].tools.flatMap((t: any) => t.functionDeclarations ?? []);
+    for (const d of decls) expect(d.parametersJsonSchema.properties.page.type).toBe('integer');
+    expect(decls.map((d: any) => d.name).sort()).toEqual(['search_arcades', 'search_charts', 'search_posts', 'search_reports']);
+    // 레벨은 기억이 아니라 앱 값으로 — 이 규칙이 프롬프트에서 사라지면 화면과 다른 레벨을 말합니다
+    expect(received[0].systemInstruction.parts[0].text).toContain('먼저 search_charts');
+    const reports = decls.find((d: any) => d.name === 'search_reports');
+    expect(reports.parametersJsonSchema.properties.arcade.type).toBe('string');
+  });
+
+  it('채보 도구를 부르면 실행해서 돌려준다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [callCandidate('search_charts', { machine: '사볼', query: '冥' }), textCandidate('冥 은 EXH 18 이에요')];
+    const { status } = await post([{ role: 'user', text: '사볼 冥 레벨' }]);
+    expect(status).toBe(200);
+    const parts = received[1].contents.at(-1).parts;
+    expect(parts[0].functionResponse.name).toBe('search_charts');
+    expect(parts[0].functionResponse.response.output.echo).toEqual({ machine: '사볼', query: '冥' });
+  });
+
+  /**
+   * 기준점과 길찾기 (2026-11-17). 둘 다 **모델을 거치지 않는** 값입니다 — 기준점은 도구까지만
+   * 가고, 길찾기 링크는 도구가 모은 것을 라우트가 응답에 답니다 (lib/chat-tools.ts ChatToolContext).
+   */
+  it('기준점은 도구에만 넘기고 모델로 가는 요청에는 싣지 않는다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    const tools = await import('@/lib/chat-tools');
+    queue = [callCandidate('search_arcades', { machine: '사볼', radiusKm: 5 }), textCandidate('답')];
+
+    await post([{ role: 'user', text: '내 근처 사볼 있는 곳' }], true, {
+      near: { lat: 37.123456, lng: 127.654321 },
+    });
+
+    const [args, ctx] = vi.mocked(tools.searchArcades).mock.calls.at(-1)!;
+    expect(args).toEqual({ machine: '사볼', radiusKm: 5 });
+    expect(ctx?.near).toEqual({ lat: 37.123456, lng: 127.654321 });
+
+    // 두 번의 요청 본문 어디에도 좌표가 없다 (시스템 프롬프트 · 대화 · 도구 결과)
+    const sent = JSON.stringify(received);
+    expect(sent).not.toContain('37.123456');
+    expect(sent).not.toContain('127.654321');
+  });
+
+  it('도구가 돌려준 오락실 중 답변에 나온 곳의 길찾기 링크만 응답에 단다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    const tools = await import('@/lib/chat-tools');
+    vi.mocked(tools.searchArcades).mockImplementationOnce(async (_args, ctx) => {
+      ctx?.places?.set('홍대 펀시티', { name: '홍대 펀시티', distance: '850m', directions: 'https://map.kakao.com/link/to/a' });
+      ctx?.places?.set('신촌 게임파크', { name: '신촌 게임파크', distance: '2.3km', directions: 'https://map.kakao.com/link/to/b' });
+      return { arcades: [{ name: '홍대 펀시티' }, { name: '신촌 게임파크' }] };
+    });
+    queue = [callCandidate('search_arcades', { radiusKm: 5 }), textCandidate('가장 가까운 곳은 홍대 펀시티입니다.')];
+
+    const { json } = await post([{ role: 'user', text: '가까운 데 어떻게 가?' }]);
+
+    expect(json.places).toEqual([
+      { name: '홍대 펀시티', distance: '850m', directions: 'https://map.kakao.com/link/to/a' },
+    ]);
+  });
+
+  it('오락실 도구를 부르지 않은 답에는 길찾기 링크가 없다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [textCandidate('홍대 펀시티는 모르는 곳입니다.')];
+    const { json } = await post([{ role: 'user', text: '홍대 펀시티 어때?' }]);
+    expect(json.places).toBeUndefined();
+  });
+
+  it('가는 길은 도구의 오락실 이름으로 안내하고 주소를 지어내지 않게 한다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    queue = [textCandidate('답')];
+    await post([{ role: 'user', text: '거기 어떻게 가?' }]);
+
+    const text = systemText();
+    expect(text).toMatch(/이름을 도구가 준 그대로/);
+    expect(text).toMatch(/지도 주소\(URL\)를 직접 쓰지 말고/);
+    expect(text).toMatch(/radiusKm/);
+    const arcadeTool = received[0].tools
+      .flatMap((t: any) => t.functionDeclarations ?? [])
+      .find((d: any) => d.name === 'search_arcades');
+    expect(arcadeTool.parametersJsonSchema.properties.radiusKm.type).toBe('number');
+  });
+
+  it('기준점이 좌표 범위를 벗어나면 400 으로 막는다', async () => {
+    process.env.GEMINI_API_KEY = 'stub-key';
+    const { status } = await post([{ role: 'user', text: '안녕' }], true, { near: { lat: 999, lng: 0 } });
+    expect(status).toBe(400);
+    expect(received).toEqual([]);
   });
 
   it('입력이 규칙에 맞지 않으면 400 으로 막는다', async () => {

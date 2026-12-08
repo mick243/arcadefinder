@@ -1,15 +1,26 @@
 node_modules/
 .next/
+# bench 가 A/B 비교용으로 뽑아 두는 빌드 산출물 (각 99MB)
+.next-ab/
+.next-before/
 .pglite/
-# uploads/ 는 **추적합니다.** 첨부가 `process.cwd()/uploads` 에 있어서, 무시하면
-# 워크트리마다 파일이 없어 글의 사진·영상이 404 가 됩니다 (lib/uploads.ts).
-# ⚠ 바이너리가 이력에 영구히 남습니다 — 큰 영상을 올릴 거면 S3/R2 로 옮기세요.
+# 첨부 원본 (사진 · 동영상). 이 저장소는 **공개** 라 추적하지 않습니다 — 사용자가
+# 올린 파일이 그대로 공개되고, 한 번 커밋하면 이력에서 지우는 데 force push 가 듭니다.
+# 그래서 clone · 워크트리에는 첨부가 없고 글의 사진·영상이 404 입니다. 의도된 동작이고,
+# 원본은 주 체크아웃의 uploads/ 에 있습니다 (lib/uploads.ts 가 process.cwd() 기준으로 읽음).
+# 백업은 git 이 아니라 tar.zst 로 뜹니다 — deploy/README.md 의 복구 절차를 보세요.
+# 맨 앞 / 는 필수입니다 — 빼면 어느 깊이든 uploads 디렉터리가 걸려서 app/api/uploads/
+# (라우트) 에 새로 만든 파일이 소리 없이 빠집니다. 그 라우트는 이미 한 번 사라졌다
+# PR #3 으로 되살아났습니다.
+/uploads/
 # DB 덤프 (pg_dump). 파괴적 작업 전에 떠 두는 복구용 — 커밋하면 안 됩니다
 backups/
 .env.local
 next-env.d.ts
 *.tsbuildinfo
 coverage/
+# 워크트리 (git worktree add 가 만드는 별도 작업 트리)
+.claude/worktrees/
 
 # 오락실 수입 스크립트의 진행 상태 (하루 한도·이어서 하기)
 .arcade-import-state.json
@@ -23,3 +34,12 @@ logs/
 # Prisma 가 만들어 내는 클라이언트 — 스키마에서 언제든 다시 생성됩니다 (postinstall).
 # 커밋하면 리뷰가 생성물로 덮이고, 스키마와 어긋난 채 남을 수 있습니다.
 lib/generated/
+
+# 네이버 클라우드 배포 (deploy/ncp) — 빌드 산출물 · 빌드 값 · 서버로 가는 비밀
+deploy/ncp/out/
+deploy/ncp/build.env
+deploy/ncp/server.env
+deploy/ncp/grafana-cloud.env
+
+# 로컬 Prometheus · Grafana (monitoring/) — 지표 토큰 · 개발 DB 접속 정보
+monitoring/.env

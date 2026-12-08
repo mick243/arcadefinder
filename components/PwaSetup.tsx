@@ -103,16 +103,23 @@ export default function PwaSetup() {
 
   return (
     <div className="pwa-banner" role="complementary" aria-label="앱 설치 안내">
-      <span className="pwa-banner-icon" aria-hidden="true">
-        📍
-      </span>
+      <svg className="pwa-banner-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <path
+          d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11Z M12 10.5a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6Z"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
       {installEvent ? (
         <>
           <span className="pwa-banner-text">
             <strong>앱으로 설치</strong>하면 홈 화면에서 바로 열 수 있어요.
           </span>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => void install()}>
-            설치
+            앱 설치하기
           </button>
         </>
       ) : (
@@ -120,7 +127,13 @@ export default function PwaSetup() {
           Safari 아래 <strong>공유</strong> 버튼 → <strong>홈 화면에 추가</strong>로 앱처럼 쓸 수 있어요.
         </span>
       )}
-      <button type="button" className="pwa-banner-close" aria-label="닫기" onClick={dismiss}>
+      <button
+        type="button"
+        className="pwa-banner-close"
+        aria-label="설치 안내 닫기"
+        title="설치 안내 닫기 (30일 동안 다시 안 떠요)"
+        onClick={dismiss}
+      >
         ✕
       </button>
     </div>

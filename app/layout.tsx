@@ -1,14 +1,20 @@
 import type { Metadata, Viewport } from 'next';
 import ChatBotHost from '@/components/ChatBotHost';
 import HistoryBar from '@/components/HistoryBar';
+import OpsAlertBell from '@/components/OpsAlertBell';
 import PwaSetup from '@/components/PwaSetup';
 import TopNav from '@/components/TopNav';
+import UsageBeacon from '@/components/UsageBeacon';
+import ZoomReset from '@/components/ZoomReset';
 import { THEME_INIT_SCRIPT } from '@/lib/theme';
 import { publicAppUrl } from '@/lib/app-url';
+// 글꼴을 globals.css 보다 먼저 — 가변 Pretendard 를 글자 범위별로 나눠 둔 것이라 화면에 나온
+// 글자가 든 조각만 받습니다 (app/fonts/pretendard, OFL-1.1). CSP 가 font-src 'self' 라 CDN 대신 직접 둡니다.
+import './fonts/pretendard/pretendardvariable-dynamic-subset.css';
 import './globals.css';
 
 const TITLE = '오락실 파인더';
-const DESCRIPTION = '내 주변 오락실 위치 · 보유 기종 · 실시간 대기 제보를 모으는 크라우드소싱 지도와 리듬게임 커뮤니티';
+const DESCRIPTION = '내 주변 오락실 위치 · 있는 게임 · 실시간 대기 제보를 함께 모으는 지도와 리듬게임 커뮤니티';
 
 export const metadata: Metadata = {
   // 상대 경로(OG 이미지·canonical)를 절대 주소로 바꾸는 기준. 운영은 APP_URL 필수.
@@ -46,7 +52,11 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: '#161a22',
+  // 주소창 색 — 상단 네비(--panel)와 같은 색. 라이트·다크 각각
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
+    { media: '(prefers-color-scheme: dark)', color: '#1b1d22' },
+  ],
   width: 'device-width',
   initialScale: 1,
   // 홈 화면 앱(standalone)에서 노치·홈 인디케이터 뒤까지 그리고, safe-area 는 CSS 가 챙깁니다
@@ -77,7 +87,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         {/* 화면 아래 가운데에 떠 있는 뒤로 · 앞으로 · 새로고침 (components/HistoryBar.tsx).
             모든 화면에 있어야 하므로 페이지가 아니라 레이아웃에 답니다. */}
         <HistoryBar />
+        {/* 관리자에게만 — Grafana 운영 알림의 요약과 기기 알림 (components/OpsAlertBell.tsx) */}
+        <OpsAlertBell />
         <PwaSetup />
+        {/* 로그인처럼 화면만 바꾸는 이동에서 iOS 확대가 다음 화면까지 남지 않게 (components/ZoomReset.tsx) */}
+        <ZoomReset />
+        {/* 화면에 머문 시간 — 관리자 이용 통계(/admin/stats)용. 누구인지는 보내지 않습니다 (components/UsageBeacon.tsx) */}
+        <UsageBeacon />
       </body>
     </html>
   );

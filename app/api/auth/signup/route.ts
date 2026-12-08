@@ -1,4 +1,5 @@
 import { after, NextResponse } from 'next/server';
+import { fail, handle, readJson, tooMany } from '@/lib/api-errors';
 import { appOrigin } from '@/lib/app-url';
 import {
   clearLoginFailures,
@@ -6,12 +7,14 @@ import {
   createAccount,
   loginLockRemainingMs,
   noteLoginFailure,
+  RESERVED_NICKNAME_MESSAGE,
   setSessionCookie,
   signupConflictReason,
 } from '@/lib/auth';
-import { sendVerificationMail } from '@/lib/email-verify';
+import { isEmailMaskingOn } from '@/lib/email-mask';
+import { isMailConfigured, sendVerificationMail } from '@/lib/email-verify';
 import { isUniqueViolation } from '@/lib/pg-errors';
-import { formatIssues, signupInputSchema } from '@/lib/validation';
+import { formatIssues, issueFields, signupInputSchema } from '@/lib/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -28,15 +31,20 @@ export const dynamic = 'force-dynamic';
  * `/verify-email` 에서 다시 보낼 수 있습니다.
  *
  * 확인은 **관문이 아닙니다.** 확인 전에도 둘러보고 글을 씁니다. 확인이 여는
- * 것은 앞으로 붙을 비밀번호 찾기입니다 (lib/email-verify.ts).
+ * 것은 비밀번호 찾기입니다 (lib/password-reset.ts — 확인된 이메일로만 링크를 보냅니다).
+ * 응답의 `emailVerification`('sent' | 'off')으로 가입 완료 화면이 그 안내를 한 줄로 합니다.
  *
  * 가입해서 얻는 건 "이 닉네임은 내 것" 뿐이고, 관리자 권한은 여기로 오지 않습니다
  * (lib/auth.ts createAccount 는 is_admin 을 건드리지 않습니다).
  *
  * 시도 제한은 로그인과 같은 통을 쓰되 키를 나눕니다 — 가입 실패로 로그인이
  * 잠기면 이미 계정이 있는 사람이 남의 시도 때문에 못 들어옵니다.
+ *
+ * 400 · 409 에는 **어느 칸이 문제인지**(`field`)를 함께 줍니다. 가입 화면은 한 단계에
+ * 한 칸만 묻기 때문에(docs/DESIGN-GUIDE.md §1-2), 문구만으로는 사용자를 어느 단계로
+ * 돌려보낼지 알 수 없습니다. 값은 입력 스키마의 키 이름(`nickname` · `email` · …)입니다.
  */
-export async function POST(request: Request) {
+async function onPost(request: Request) {
   /**
    * 가입 제한은 IP 밖에 근거가 없습니다 — 아직 계정이 없으니 계정 단위로 셀 수가
    * 없습니다. 그래서 **클라이언트를 신뢰할 수 있을 때만** 셉니다
@@ -54,39 +62,29 @@ export async function POST(request: Request) {
   const key = ip === null ? null : `signup:${ip}`;
   const lockedFor = key === null ? 0 : await loginLockRemainingMs(key);
   if (lockedFor > 0) {
-    return NextResponse.json(
-      { error: `가입 시도가 많습니다. ${Math.ceil(lockedFor / 60000)}분 후 다시 시도해 주세요` },
-      { status: 429 },
-    );
+    return tooMany(`가입 시도가 많아 잠깐 막았어요. ${Math.ceil(lockedFor / 60000)}분 뒤에 다시 시도해 주세요`, lockedFor);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'JSON 본문을 파싱할 수 없습니다' }, { status: 400 });
-  }
-
-  const parsed = signupInputSchema.safeParse(body);
+  const raw = await readJson(request);
+  if (!raw.ok) return raw.response;
+  const parsed = signupInputSchema.safeParse(raw.value);
   if (!parsed.success) {
-    return NextResponse.json(
-      { error: '입력값이 올바르지 않습니다', details: formatIssues(parsed.error) },
-      { status: 400 },
-    );
+    const details = formatIssues(parsed.error);
+    // 한 칸짜리 화면이라 첫 문구를 그대로 error 로 줍니다 — "다시 확인해 주세요" 만으로는 무엇을 고칠지 모릅니다.
+    return fail(400, details[0] ?? '입력한 내용을 다시 확인해 주세요', {
+      details,
+      extra: { field: issueFields(parsed.error)[0] ?? null },
+    });
   }
 
   try {
-    const result = await createAccount(
-      parsed.data.nickname,
-      parsed.data.password,
-      parsed.data.email,
-    );
+    const result = await createAccount(parsed.data.nickname, parsed.data.password, parsed.data.email);
     if (!result.ok) {
       // 로그인과 달리 "이미 있는 아이디" 를 숨기지 않습니다. 숨기면 가입이
       // 불가능해집니다 — 무엇을 고쳐야 하는지 알려 줄 방법이 없습니다.
       // 어차피 플레이어 목록에 닉네임이 그대로 보입니다.
       if (key !== null) await noteLoginFailure(key);
-      return NextResponse.json({ error: conflictMessage(result.reason) }, { status: 409 });
+      return conflictResponse(result.reason);
     }
 
     if (key !== null) await clearLoginFailures(key);
@@ -99,22 +97,27 @@ export async function POST(request: Request) {
       await sendVerificationMail(newPlayerId, origin);
     });
 
+    // 가입 완료 화면이 "확인 메일을 보냈어요" 라고 말해도 되는지 (UX 시험 A-2).
+    // 이메일을 가리는 기간이거나 운영에 메일 키가 없으면 보내지 않으므로 'off' — 보내지 않은
+    // 메일을 기다리게 하지 않습니다. 발송 자체의 성패는 after() 뒤라 여기서 알 수 없습니다.
+    const emailVerification =
+      isEmailMaskingOn() || (process.env.NODE_ENV === 'production' && !isMailConfigured()) ? 'off' : 'sent';
+
     return setSessionCookie(
-      NextResponse.json({ user: result.user }, { status: 201 }),
+      NextResponse.json({ user: result.user, emailVerification }, { status: 201 }),
       result.user.playerId,
     );
   } catch (err) {
     // 같은 순간에 같은 아이디·같은 주소로 두 명이 가입한 경우 (createAccount 의
     // 선검사와 INSERT 사이). 500 이 아니라 위와 같은 안내로 돌려줍니다.
     if (isUniqueViolation(err)) {
-      return NextResponse.json(
-        { error: conflictMessage(signupConflictReason(err)) },
-        { status: 409 },
-      );
+      return conflictResponse(signupConflictReason(err));
     }
     throw err;
   }
 }
+
+export const POST = handle(onPost);
 
 /**
  * 겹쳤을 때 뭐라고 할 것인가.
@@ -131,7 +134,21 @@ export async function POST(request: Request) {
  * 바꾸는 것이 정석입니다. 답은 화면이 아니라 메일함에만 있게 됩니다.
  */
 function conflictMessage(reason: 'taken' | 'reserved' | 'email-taken'): string {
-  return reason === 'email-taken'
-    ? '이미 가입에 사용된 이메일입니다. 로그인하거나 비밀번호 찾기를 이용해 주세요'
-    : '이미 사용 중인 아이디입니다';
+  if (reason === 'email-taken') {
+    return '이미 가입한 이메일이에요. 그 계정으로 로그인해 주세요';
+  }
+  // 예약어를 "이미 사용 중" 이라고 하면 숫자만 바꿔 다시 시도하게 됩니다 — 그래도 막힙니다.
+  return reason === 'reserved'
+    ? RESERVED_NICKNAME_MESSAGE
+    : '이미 누가 쓰고 있는 아이디예요. 다른 아이디를 골라 주세요';
+}
+
+/** 겹친 값이 어느 칸인가 — 가입 화면이 그 단계로 돌아갑니다 */
+function conflictField(reason: 'taken' | 'reserved' | 'email-taken'): 'nickname' | 'email' {
+  return reason === 'email-taken' ? 'email' : 'nickname';
+}
+
+/** 409 + 문구 + 돌아갈 칸(`field`) */
+function conflictResponse(reason: 'taken' | 'reserved' | 'email-taken') {
+  return fail(409, conflictMessage(reason), { extra: { field: conflictField(reason) } });
 }

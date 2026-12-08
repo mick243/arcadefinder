@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { CONTACT_EMAIL, LEGAL_EFFECTIVE_DATE, LEGAL_PLACEHOLDERS_PRESENT, OPERATOR_NAME } from '@/lib/legal';
+import { CONTACT_EMAIL, LEGAL_EFFECTIVE_DATE, OPERATOR_NAME, SHOW_LEGAL_DEV_WARNING } from '@/lib/legal';
 
 export const metadata = {
   title: '개인정보처리방침',
@@ -21,7 +21,8 @@ export default function PrivacyPage() {
       <article className="legal">
         <h1>개인정보처리방침</h1>
         <p className="muted small">시행일 {LEGAL_EFFECTIVE_DATE}</p>
-        {LEGAL_PLACEHOLDERS_PRESENT && (
+        {/* 설정 키 안내는 개발 모드에서만 (docs/DESIGN-GUIDE.md §6) — 운영 빌드는 값이 비면 기동 검사에서 막힙니다 (lib/env-check.ts) */}
+        {SHOW_LEGAL_DEV_WARNING && (
           <p className="warn">
             운영자 정보가 설정되지 않았습니다 — <code>NEXT_PUBLIC_OPERATOR_NAME</code> ·{' '}
             <code>NEXT_PUBLIC_CONTACT_EMAIL</code> 을 채우세요. (이 경고는 값이 있으면 사라집니다)
@@ -63,6 +64,11 @@ export default function PrivacyPage() {
               <td>서비스 제공(다른 이용자에게 표시)</td>
             </tr>
             <tr>
+              <td>신고 내용(신고한 글, 사유, 덧붙인 설명)과 차단 목록</td>
+              <td>신고·차단 시</td>
+              <td>운영자의 신고 처리, 차단한 사람의 글을 내 화면에서 가리기 (신고한 사람은 신고당한 사람에게 공개하지 않습니다)</td>
+            </tr>
+            <tr>
               <td>챗봇에 입력한 질문</td>
               <td>챗봇 이용 시</td>
               <td>답변 생성 (아래 3항의 처리 위탁 참고)</td>
@@ -79,11 +85,17 @@ export default function PrivacyPage() {
           <strong>쿠키</strong>: 로그인 상태 유지를 위한 세션 쿠키(7일) 하나와, 소셜 로그인 진행 중에만
           쓰는 임시 쿠키를 사용합니다. 광고·추적 쿠키는 쓰지 않습니다.
         </p>
+        <p>
+          <strong>이용 통계</strong>: 서비스를 고치는 데 참고하려고, 어떤 화면을 열었는지와 그 화면이 보인
+          시간을 <strong>화면별·날짜별 합계로만</strong> 저장합니다. 계정·IP 주소·기기 정보와 연결하지 않아
+          누가 이용했는지 알 수 없으며, 쿠키를 쓰지 않습니다.
+        </p>
 
         <h2>2. 보유 기간</h2>
         <ul>
           <li>계정 정보: 탈퇴 시까지. 탈퇴하면 즉시 삭제합니다.</li>
           <li>게시물: 탈퇴 시 글·댓글·리뷰·채보 평가·즐겨찾기는 삭제하고, 오락실 제보는 작성자 정보를 지워 익명으로 남깁니다(지도 정보의 근거).</li>
+          <li>신고·차단: 탈퇴 시 내가 한 신고와 차단 목록은 삭제합니다. 내 글에 들어온 신고는 처리 기록으로 남기되 작성자 정보는 지웁니다.</li>
           <li>시도 횟수 카운터(IP·계정 키): 마지막 기록 후 최대 1일.</li>
           <li>세션 쿠키: 발급 후 7일 또는 로그아웃 시.</li>
         </ul>

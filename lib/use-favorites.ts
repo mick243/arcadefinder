@@ -131,12 +131,8 @@ export function useFavorites(): Favorites {
 
       try {
         const res = had
-          ? await fetch(`/api/favorites?arcadeId=${arcadeId}`, { method: 'DELETE' })
-          : await fetch('/api/favorites', {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ arcadeId }),
-            });
+          ? await fetch(`/api/favorites/${arcadeId}`, { method: 'DELETE' })
+          : await fetch(`/api/favorites/${arcadeId}`, { method: 'PUT' });
         if (!res.ok) throw new Error(String(res.status));
         const data = (await res.json()) as { arcadeIds?: number[] };
         // 서버가 돌려준 목록으로 맞춥니다 — 다른 탭에서 담은 곳까지 따라옵니다.

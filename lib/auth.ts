@@ -7,9 +7,13 @@ import {
 import { promisify } from 'node:util';
 import { NextResponse } from 'next/server';
 import { SESSION_COOKIE, type SessionUser } from './auth-types';
-import { noteLoginFailure as noteLoginFailureSql } from './typed-sql';
+import { emailForStorage, isEmailMaskingOn, maskEmail } from './email-mask';
+import { noteLoginFailure as noteLoginFailureSql, takeLoginAttempt as takeLoginAttemptSql } from './typed-sql';
 import { isUniqueViolation, violatedConstraint } from './pg-errors';
 import { getPrismaClient } from './prisma';
+import { logger } from './log';
+
+const log = logger('auth');
 
 /**
  * 인증.
@@ -104,7 +108,7 @@ function sessionSecret(): string {
   }
   if (!warnedAboutSecret) {
     warnedAboutSecret = true;
-    console.warn('[auth] AUTH_SECRET 미설정 — 개발용 고정 키로 서명합니다');
+    log.warn('AUTH_SECRET 미설정 — 개발용 고정 키로 서명합니다');
   }
   return 'arcade-finder-dev-secret-do-not-use-in-production';
 }
@@ -214,6 +218,8 @@ export async function getSession(request: Request): Promise<SessionUser | null> 
 
   const row = await playerRow(token.playerId);
   if (!row || row.epoch !== token.epoch) return null;
+  // 정지 중인 계정은 로그인이 아닙니다 (db/migrate-083). 요청마다 DB 를 보므로 정지는 즉시 통합니다.
+  if (row.suspendedUntil !== null && row.suspendedUntil.getTime() > Date.now()) return null;
 
   return { playerId: token.playerId, nickname: row.nickname, isAdmin: row.isAdmin };
 }
@@ -221,14 +227,41 @@ export async function getSession(request: Request): Promise<SessionUser | null> 
 /** 세션 판정에 필요한 players 한 줄. 계정이 없으면 null */
 async function playerRow(
   playerId: number,
-): Promise<{ nickname: string; isAdmin: boolean; epoch: number } | null> {
+): Promise<{ nickname: string; isAdmin: boolean; epoch: number; suspendedUntil: Date | null } | null> {
   const prisma = await getPrismaClient();
   const row = await prisma.players.findUnique({
     where: { id: playerId },
-    select: { nickname: true, is_admin: true, token_epoch: true },
+    select: { nickname: true, is_admin: true, token_epoch: true, suspended_until: true },
   });
   if (!row) return null;
-  return { nickname: row.nickname, isAdmin: !!row.is_admin, epoch: Number(row.token_epoch) };
+  return {
+    nickname: row.nickname,
+    isAdmin: !!row.is_admin,
+    epoch: Number(row.token_epoch),
+    suspendedUntil: row.suspended_until ?? null,
+  };
+}
+
+/**
+ * 정지 중이면 사용자에게 보여 줄 문구, 아니면 null.
+ *
+ * 로그인 · 소셜 로그인이 세션을 내주기 **전에** 부릅니다. getSession 도 정지를 막지만, 그것만 두면
+ * 정지된 사람은 로그인이 "성공" 한 뒤 아무 이유 없이 로그아웃된 것처럼 보입니다.
+ */
+export async function suspensionMessage(playerId: number, now = new Date()): Promise<string | null> {
+  const prisma = await getPrismaClient();
+  const row = await prisma.players.findUnique({
+    where: { id: playerId },
+    select: { suspended_until: true, suspended_reason: true },
+  });
+  const until = row?.suspended_until;
+  if (!until || until.getTime() <= now.getTime()) return null;
+  const when =
+    until.getUTCFullYear() >= 9999
+      ? '무기한'
+      : `${until.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'medium', timeStyle: 'short' })}까지`;
+  const reason = row?.suspended_reason ? ` (사유: ${row.suspended_reason})` : '';
+  return `이용이 정지된 계정입니다 — ${when}${reason}. 문의는 개인정보처리방침의 연락처로 보내 주세요.`;
 }
 
 /**
@@ -306,7 +339,7 @@ export async function requirePlayer(request: Request): Promise<PlayerGuard> {
   if (playerId === null) {
     return {
       ok: false,
-      response: NextResponse.json({ error: '로그인이 필요합니다' }, { status: 401 }),
+      response: NextResponse.json({ error: '로그인한 뒤 다시 시도해 주세요' }, { status: 401 }),
     };
   }
   return { ok: true, playerId };
@@ -331,13 +364,13 @@ export async function requireAdmin(request: Request): Promise<AdminGuard> {
   if (!user) {
     return {
       ok: false,
-      response: NextResponse.json({ error: '관리자 로그인이 필요합니다' }, { status: 401 }),
+      response: NextResponse.json({ error: '관리자로 로그인해 주세요' }, { status: 401 }),
     };
   }
   if (!user.isAdmin) {
     return {
       ok: false,
-      response: NextResponse.json({ error: '관리자 권한이 없습니다' }, { status: 403 }),
+      response: NextResponse.json({ error: '관리자만 할 수 있어요' }, { status: 403 }),
     };
   }
   return { ok: true, user };
@@ -374,7 +407,39 @@ export function configuredAdminNickname(): string {
  * (ensureAdminAccount)이 UNIQUE 에 막히는 어긋남이 생깁니다.
  */
 export function isReservedNickname(name: string): boolean {
-  return name.toLowerCase() === configuredAdminNickname().toLowerCase();
+  if (name.toLowerCase() === configuredAdminNickname().toLowerCase()) return true;
+  return impersonatesOperator(name);
+}
+
+/** 사칭으로 막는 아이디를 고르려 할 때 보여 주는 말 (가입 · 닉네임 변경 공통) */
+export const RESERVED_NICKNAME_MESSAGE = '운영자로 오해할 수 있는 아이디는 쓸 수 없습니다';
+
+/**
+ * 운영자로 오해할 수 있는 낱말. 한글은 이름 어디에 있어도 막습니다.
+ * 영문은 낱말 단위로 봅니다 — 아무 데서나 찾으면 'badminton' · 'stafford' 까지 걸립니다.
+ * admin 만은 앞뒤에 붙어도 막습니다("administrator", "kimadmin").
+ */
+const OPERATOR_WORDS_KO = ['관리자', '운영자', '운영진', '운영팀', '관리팀', '오락실파인더'];
+const OPERATOR_WORDS_EN = ['moderator', 'operator', 'staff', 'sysop'];
+
+/**
+ * 약관은 "타인을 사칭하는 이름은 쓸 수 없다" 고 적었는데, 막는 것은 관리자 아이디와
+ * 똑같은 이름 하나뿐이라 "운영자" 로 가입이 됐습니다(2026-10-28 QA). 글 신고가 없는
+ * 지금은 그 이름으로 쓴 공지 흉내를 사용자가 가려낼 방법도 없습니다.
+ *
+ * 한글은 띄어쓰기·점·밑줄·하이픈을 접어서 봅니다 — "운영 자" 가 빠져나가지 않게.
+ * 영문은 한글·숫자·기호에서 끊은 낱말로 봅니다("Admin_01" → admin, "운영staff" → staff).
+ * 이미 이런 이름을 쓰는 계정은 그대로 둡니다(가입과 이름 바꾸기에서만 봅니다).
+ */
+function impersonatesOperator(name: string): boolean {
+  const lower = name.normalize('NFKC').toLowerCase();
+  const folded = lower.replace(/[\s._\-·•]+/g, '');
+  if (OPERATOR_WORDS_KO.some((w) => folded.includes(w))) return true;
+  if (folded.includes('arcadefinder')) return true;
+  const words = lower.split(/[^a-z]+/).filter(Boolean);
+  return words.some(
+    (w) => w.startsWith('admin') || w.endsWith('admin') || OPERATOR_WORDS_EN.includes(w),
+  );
 }
 
 /**
@@ -401,7 +466,7 @@ export async function ensureAdminAccount(): Promise<{ id: number; nickname: stri
       data: { nickname, is_admin: true, password_hash: await hashPassword(password) },
       select: { id: true },
     });
-    console.log(`[auth] 관리자 계정 생성 — ${nickname}`);
+    log.info('관리자 계정 생성', { nickname });
     return { id: created.id, nickname };
   }
 
@@ -473,24 +538,32 @@ export async function createAccount(
     이름은 대소문자만 다른 것도 같은 이름으로 봅니다 (migrate-027 의 lower() 인덱스와
     같은 기준 — 여기만 바이트 일치로 보면 안내 없이 23505 로 떨어집니다).
     `mode: 'insensitive'` 가 그 lower() 비교입니다.
+
+    이메일을 가려서 저장하는 동안(lib/email-mask.ts)에는 이메일 중복을 보지 않습니다 —
+    가린 값은 여러 사람의 주소가 같은 모양이 되어, 그걸로 막으면 남의 가입을 막습니다.
   */
+  const masking = isEmailMaskingOn();
   const dup = await prisma.players.findMany({
     where: {
       OR: [
         { nickname: { equals: name, mode: 'insensitive' } },
-        { email: { equals: email, mode: 'insensitive' } },
+        ...(masking ? [] : [{ email: { equals: email, mode: 'insensitive' as const } }]),
       ],
     },
     select: { nickname: true, email: true, email_verified_at: true },
   });
   const lower = (s: string | null) => (s ?? '').toLowerCase();
   if (dup.some((p) => lower(p.nickname) === name.toLowerCase())) return { ok: false, reason: 'taken' };
-  if (dup.some((p) => lower(p.email) === email.toLowerCase() && p.email_verified_at !== null)) {
+  if (!masking && dup.some((p) => lower(p.email) === email.toLowerCase() && p.email_verified_at !== null)) {
     return { ok: false, reason: 'email-taken' };
   }
 
   const created = await prisma.players.create({
-    data: { nickname: name, password_hash: await hashPassword(password), email },
+    data: {
+      nickname: name,
+      password_hash: await hashPassword(password),
+      email: masking ? maskEmail(email) : email,
+    },
     select: { id: true },
   });
   // 가입으로 관리자가 되지는 않습니다. is_admin 은 DB 기본값 FALSE 그대로 둡니다.
@@ -562,7 +635,10 @@ export async function linkOAuthAccount(params: {
     };
   }
 
-  const base = normalizeNickname(params.nickname, params.provider);
+  // 제공자가 준 이름이 운영자처럼 보이면(예: "운영자 김") 뒤에 숫자를 붙여도 계속
+  // 막혀서 가입 자체가 실패합니다. 그때는 이름 없이 들어온 사람과 같이 제공자 이름에서 시작합니다.
+  const given = normalizeNickname(params.nickname, params.provider);
+  const base = isReservedNickname(given) ? params.provider : given;
   let playerId: number | null = null;
   let nickname = base;
 
@@ -585,9 +661,15 @@ export async function linkOAuthAccount(params: {
   if (playerId === null) throw new Error('닉네임을 정할 수 없습니다');
 
   // 같은 신원이 그 사이 연결됐다면 조용히 넘어갑니다 (ON CONFLICT DO NOTHING).
+  // 이메일은 참고용 사본이라 가리는 동안에는 가린 값만 남깁니다 (lib/email-mask.ts).
   await prisma.player_identities.createMany({
     data: [
-      { provider: params.provider, provider_uid: params.providerUid, player_id: playerId, email: params.email },
+      {
+        provider: params.provider,
+        provider_uid: params.providerUid,
+        player_id: playerId,
+        email: emailForStorage(params.email),
+      },
     ],
     skipDuplicates: true,
   });
@@ -845,6 +927,32 @@ export async function noteLoginFailure(key: string): Promise<void> {
   });
 }
 
+/**
+ * 비밀번호를 대조하기 **전에** 시도 한 번을 세고, 남은 잠금 시간(ms)을 돌려줍니다.
+ * 0 이면 대조해도 됩니다. 맞으면 `clearLoginFailures` 로 비우고, 틀렸으면 이미 셌으니
+ * 따로 기록하지 않습니다.
+ *
+ * `loginLockRemainingMs` → 대조 → `noteLoginFailure` 로 나누면 판정과 기록 사이에
+ * scrypt 만큼의 틈이 생깁니다. 같은 순간에 보낸 요청은 모두 "아직 안 잠김" 을 읽고
+ * 지나가서, 8회 제한이 보낸 개수만큼 늘어납니다. 그래서 비밀번호를 대조하는 곳
+ * (로그인 · /account 본인 확인)은 이쪽을 씁니다. 가입처럼 **실패만** 세는 곳은
+ * 대조가 없어 틈이 문제 되지 않으므로 앞의 두 함수를 그대로 씁니다.
+ */
+export async function takeLoginAttempt(key: string): Promise<number> {
+  const prisma = await getPrismaClient();
+  // 원자적 UPSERT 한 문장 — prisma/sql/takeLoginAttempt.sql
+  const [row] = await prisma.$queryRawTyped(takeLoginAttemptSql(key, LOCK_MINUTES, MAX_FAILURES));
+
+  // 낡은 줄 청소는 noteLoginFailure 와 같습니다.
+  await prisma.login_failures.deleteMany({
+    where: { until: { lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+  });
+
+  if (!row || row.count <= MAX_FAILURES) return 0;
+  const left = row.until.getTime() - Date.now();
+  return left > 0 ? Math.ceil(left) : 0;
+}
+
 /** 성공했으니 카운터를 비웁니다 */
 export async function clearLoginFailures(key: string): Promise<void> {
   const prisma = await getPrismaClient();
@@ -910,7 +1018,17 @@ export function clientKey(request: Request): string | null {
  * 대소문자를 접는 이유: DB 의 닉네임 중복 차단이 `lower()` 기준이라(migrate-027)
  * 'Admin' 과 'admin' 이 같은 계정입니다. 접지 않으면 **대소문자만 바꿔가며
  * 카운터를 초기화**할 수 있습니다.
+ *
+ * 머리말(`login:`)은 아래 `accountCheckKey` 와 겹치지 않게 따로 둡니다. 예전에는 둘 다
+ * `account:` 여서 닉네임 '13' 의 로그인 키가 13번 회원의 /account 키와 같았습니다 —
+ * 남의 닉네임으로 틀려서 그 회원을 잠그거나, 내 계정으로 성공해서 그 회원의 카운터를
+ * 비울 수 있었습니다.
  */
 export function accountKey(nickname: string): string {
-  return `account:${nickname.normalize('NFC').trim().toLowerCase()}`;
+  return `login:${nickname.normalize('NFC').trim().toLowerCase()}`;
+}
+
+/** /account 의 본인 확인(수정 · 탈퇴 · 입장 확인)이 함께 쓰는 키. 회원번호 기준입니다 */
+export function accountCheckKey(playerId: number): string {
+  return `acct:${playerId}`;
 }

@@ -36,11 +36,14 @@ function toReview(r: ReviewRow): ArcadeReview {
   };
 }
 
-export async function listReviews(arcadeId: number): Promise<ArcadeReview[]> {
+/** 최근 것부터. limit 이 없으면 전부 (상세 화면이 쪽을 나눠 그립니다 — components/ArcadeReviews.tsx) */
+export async function listReviews(arcadeId: number, opts: { limit?: number } = {}): Promise<ArcadeReview[]> {
   const prisma = await getPrismaClient();
   const rows = await prisma.arcade_reviews.findMany({
     where: { arcade_id: arcadeId },
-    orderBy: { created_at: 'desc' },
+    // id 로 마지막 순서를 못 박습니다 — 같은 시각에 쓴 리뷰가 있으면 상한이 어느 쪽을 자를지 흔들립니다.
+    orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+    ...(opts.limit === undefined ? {} : { take: opts.limit }),
     include: reviewInclude,
   });
   return rows.map(toReview);
@@ -89,11 +92,26 @@ export async function deleteReview(arcadeId: number, playerId: number): Promise<
 }
 
 /**
+ * 관리자가 남의 리뷰를 지웁니다. 그 오락실의 리뷰가 아니면 지우지 않습니다 —
+ * 번호만 맞으면 다른 오락실의 평점 캐시를 건드리게 됩니다.
+ */
+export async function deleteReviewById(arcadeId: number, reviewId: number): Promise<boolean> {
+  const prisma = await getPrismaClient();
+  const { count } = await prisma.arcade_reviews.deleteMany({
+    where: { id: reviewId, arcade_id: arcadeId },
+  });
+  if (count === 0) return false;
+  await recalc(arcadeId);
+  await dropSummary(arcadeId);
+  return true;
+}
+
+/**
  * 리뷰가 바뀌었으니 AI 요약 캐시를 버립니다 (db/migrate-073-review-summaries.sql).
  *
  * lib/review-summary.ts 를 import 하지 않고 직접 지웁니다 — 그쪽이 이 파일의
  * listReviews 를 쓰므로 서로 import 하면 순환이 됩니다. 다음에 상세를 여는 사람이
- * 새 요약을 만듭니다(GET /api/arcades/:id/reviews/summary).
+ * 새 요약을 만듭니다(POST /api/arcades/:id/reviews/summary — 화면이 GET 의 missing 을 보고 보냄).
  */
 async function dropSummary(arcadeId: number): Promise<void> {
   const prisma = await getPrismaClient();

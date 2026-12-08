@@ -21,7 +21,7 @@
 -- @param {Float} $5:level?
 -- @param {Boolean} $6:levelUnknown
 -- @param {Int} $7:versionId?
-SELECT c.id, s.title, s.artist, s.machine_id, c.mode, c.difficulty, c.level,
+SELECT c.id, s.title, s.artist, s.machine_id, c.mode, c.difficulty, c.level, c.level_label,
        c.vote_count, c.avg_vote, c.convergence, c.tier_code, c.special_count,
        c.video_url,
        (cr.player_id IS NOT NULL) AS my_clear,

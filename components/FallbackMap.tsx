@@ -4,6 +4,7 @@ import { hasNaverKey } from '@/lib/naver-loader';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { inBox, padBox, type Coord, type LatLngBox } from '@/lib/geo';
+import { machineSummary, machineTooltip } from '@/lib/machine-summary';
 import type { MapPaneProps } from './MapPane';
 
 /**
@@ -100,6 +101,7 @@ export default function FallbackMap({
   center,
   myLocation = null,
   rankById = null,
+  focusMachineIds = [],
   onViewportChange,
 }: MapPaneProps) {
   const boxRef = useRef<HTMLDivElement>(null);
@@ -325,10 +327,14 @@ export default function FallbackMap({
         {visible.map((a) => {
           const pos = project(a.lat, a.lng);
           const rank = rankById?.get(a.id);
+          // NaverMap 의 markerIcon 과 같은 규칙 — "13종" / "사볼 2대", 전체 목록은 툴팁으로.
+          const machines = machineSummary(a.machines, focusMachineIds);
+          const tooltip = machineTooltip(a.machines, focusMachineIds);
           return (
             <button
               key={a.id}
               type="button"
+              title={tooltip ?? undefined}
               className={`mk mk-static ${a.id === selectedId ? 'mk-on' : ''} ${
                 rank === undefined ? '' : 'mk-ranked'
               }`}
@@ -343,7 +349,7 @@ export default function FallbackMap({
               {rank !== undefined && <span className="mk-rank">{rank}</span>}
               <span className="mk-dot" />
               <span className="mk-label">{a.name}</span>
-              <span className="mk-count">{a.machines.length}</span>
+              {machines && <span className="mk-machines">{machines}</span>}
             </button>
           );
         })}
@@ -374,26 +380,31 @@ export default function FallbackMap({
             }
           >
             <span className="mk-dot" />
-            <span className="mk-label">신규 위치</span>
+            <span className="mk-label">새 위치</span>
           </div>
         )}
       </div>
 
+      {/*
+        설정 키 이름(.env.local · NEXT_PUBLIC_NAVER_MAP_KEY_ID)은 개발자에게만 쓸모 있는
+        말이라 개발 모드에서만 보인다 (docs/DESIGN-GUIDE.md §6). 운영 화면은 사람이
+        할 수 있는 일(끌기 · 휠)만 말한다.
+      */}
       <div className="map-badge">
         {hasNaverKey ? (
           // 키는 있는데 SDK 인증·로드에 실패해 여기로 내려온 경우 (components/MapPane.tsx)
-          <>지도 서비스에 연결하지 못해 간이 지도로 보여드립니다 (끌어서 이동 · 휠로 확대). 잠시 뒤 새로고침해 주세요.</>
-        ) : process.env.NODE_ENV === 'production' ? (
-          <>지도를 준비 중입니다 — 오락실 위치를 상대 배치로 보여드립니다 (끌어서 이동 · 휠로 확대).</>
-        ) : (
+          <>지도를 불러오지 못해 간이 지도로 보여 드려요 (끌어서 이동 · 휠로 확대). 잠시 뒤 새로고침해 주세요</>
+        ) : process.env.NODE_ENV !== 'production' ? (
           <>
-            지도 키 미설정 — 좌표 배치만 보여주는 대체 뷰입니다 (끌어서 이동 · 휠로 확대).
+            지도 키가 없어 좌표 배치만 보여 주는 대체 뷰예요 (끌어서 이동 · 휠로 확대).
             <code>.env.local</code> 에 <code>NEXT_PUBLIC_NAVER_MAP_KEY_ID</code> 를 넣으면 네이버
-            지도로 전환됩니다.
+            지도로 바뀌어요
           </>
+        ) : (
+          <>간이 지도로 보여 드려요 (끌어서 이동 · 휠로 확대)</>
         )}
       </div>
-      {picking && <div className="map-hint">클릭해서 오락실 위치를 지정하세요</div>}
+      {picking && <div className="map-hint">지도를 눌러 오락실 위치를 골라 주세요</div>}
     </div>
   );
 }

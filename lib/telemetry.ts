@@ -1,5 +1,3 @@
-import type { Db, Queryable } from './db';
-
 /**
  * 요청·쿼리 계측 → 30초 집계 → Pulse 로 push.
  *
@@ -30,7 +28,14 @@ import type { Db, Queryable } from './db';
  *
  * ⚠ 서버리스(Vercel)에서는 인스턴스가 요청마다 사라져 집계가 쌓이지 않는다. 그런 환경은
  *   요청 끝에 waitUntil 로 보내거나 플랫폼 관측 도구를 쓴다. 이 모듈은 상주 프로세스용이다.
+ *
+ * Prometheus — 같은 기록 지점(recordHttp · recordOperation)이 `__metricsSink` 도 부른다.
+ * 싱크는 lib/prometheus.ts 가 METRICS_TOKEN 이 있을 때만 단다. 이 파일은 그 모듈을
+ * import 하지 않는다 — Node 전용 클라이언트가 이 파일을 거쳐 다른 번들로 새지 않게.
  */
+import { logger } from './log.ts';
+
+const log = logger('telemetry');
 
 export const FLUSH_MS = 30_000;
 /** 이보다 오래 걸린 쿼리는 "느린 쿼리" 로 따로 센다 */
@@ -71,11 +76,11 @@ type State = {
 
 /**
  * 집계 상태는 globalThis 에 둔다 — 모듈 스코프에 두면 안 되는 이유가 둘이다.
- *  1. Next 는 instrumentation.ts(스팬 프로세서·리포터)와 앱 코드(lib/db.ts 의 쿼리 래퍼)를
+ *  1. Next 는 instrumentation.ts(스팬 프로세서·리포터)와 앱 코드(lib/prisma.ts 의 계측 확장)를
  *     **다른 번들**로 만들어서 이 모듈이 두 번 평가된다. 그러면 쿼리는 A 에 쌓이고 flush 는 B 를
  *     읽어 DB 지표가 영원히 0 이다. (실제로 겪었다.)
  *  2. dev HMR 로 모듈이 다시 평가되면 창 중간의 집계가 날아간다.
- * `__db` 를 globalThis 에 두는 lib/db.ts 와 같은 이유다.
+ * `__prisma` 를 globalThis 에 두는 lib/prisma.ts 와 같은 이유다.
  */
 const globalForTelemetry = globalThis as unknown as {
   __pulseTelemetry?: State;
@@ -98,6 +103,21 @@ function getState(): State {
 
 export function enabled(): boolean {
   return Boolean(process.env.PULSE_AGENT_KEY && process.env.PULSE_API_URL);
+}
+
+/** Prometheus 쪽 기록 지점. 값은 창으로 나누지 않고 누적한다 (lib/prometheus.ts) */
+export type MetricsSink = {
+  http(method: string, route: string, status: number, ms: number): void;
+  operation(key: string, ms: number, ok: boolean): void;
+};
+
+function metricsSink(): MetricsSink | undefined {
+  return (globalThis as unknown as { __metricsSink?: MetricsSink }).__metricsSink;
+}
+
+/** Pulse 든 Prometheus 든 하나라도 켜졌으면 잰다 */
+function measuring(): boolean {
+  return enabled() || metricsSink() !== undefined;
 }
 
 function bucketFor(map: Map<string, Bucket>, key: string): Bucket {
@@ -126,6 +146,13 @@ function add(b: Bucket, ms: number, opts: { error?: boolean; warn?: boolean; slo
 
 /** 요청 하나. route 는 'GET /api/arcades/[id]/reviews' 꼴 — 라우트별 버킷은 /api/* 만 만든다. */
 export function recordHttp(route: string, status: number, ms: number): void {
+  const sink = metricsSink();
+  if (sink) {
+    // Prometheus 는 페이지도 라우트별로 받는다 — 라벨이라 이름 길이 예산이 없다
+    const key = normalizeRoute(route);
+    const space = key.indexOf(' ');
+    sink.http(space < 0 ? '?' : key.slice(0, space), key.slice(space + 1), status, ms);
+  }
   if (!enabled()) return;
   const state = getState();
   const flags = { error: status >= 500, warn: status >= 400 && status < 500 };
@@ -136,7 +163,7 @@ export function recordHttp(route: string, status: number, ms: number): void {
 
 /** 쿼리 하나. SQL 은 지문으로 줄여서 담는다 — 원문은 절대 밖으로 나가지 않는다. */
 export function recordQuery(sql: string, ms: number, ok: boolean): void {
-  if (!enabled()) return;
+  if (!measuring()) return;
   recordOperation(fingerprint(sql), ms, ok);
 }
 
@@ -146,6 +173,7 @@ export function recordQuery(sql: string, ms: number, ok: boolean): void {
  * 지표 이름 규약(`query.<지문>.qpm …`)은 원시 SQL 시절과 같습니다.
  */
 export function recordOperation(key: string, ms: number, ok: boolean): void {
+  metricsSink()?.operation(key, ms, ok);
   if (!enabled()) return;
   const state = getState();
   const flags = { error: !ok, slow: ms >= SLOW_QUERY_MS };
@@ -154,7 +182,11 @@ export function recordOperation(key: string, ms: number, ok: boolean): void {
 }
 
 /**
- * 커넥션 풀이 쪼갠 시간. lib/db.ts 의 pg 어댑터가 부른다.
+ * 커넥션 풀이 쪼갠 시간.
+ *
+ * ⚠ 지금은 **부르는 곳이 없습니다.** 부르던 옛 어댑터(lib/db.ts)는 2026-09-28 에 지웠고, Prisma
+ *   경로(lib/prisma.ts)는 연산 단위(recordOperation)만 잽니다 — 풀 대기(db.wait) 지표는 09-22
+ *   이관 때부터 비어 있습니다. 되살리려면 lib/prisma.ts 의 풀(pool.connect)을 감싸 여기로 보내세요.
  *
  * recordQuery 가 재는 전체 시간에서 이 둘을 떼어 내면 남는 것이 이벤트 루프 지연이다.
  * 풀 대기는 지문별로 나누지 않는다 — 대기는 그 쿼리의 성질이 아니라 그 순간 풀의
@@ -276,32 +308,6 @@ export function snapshot(now = Date.now()): Sample[] {
   return out;
 }
 
-/** Db 어댑터를 감싸 모든 query/exec/transaction 을 잰다. 계측이 꺼져 있으면 원본을 그대로 돌려준다. */
-export function withTelemetry(db: Db): Db {
-  if (!enabled()) return db;
-
-  const timed = async <T>(sql: string, run: () => Promise<T>): Promise<T> => {
-    const t0 = performance.now();
-    try {
-      const result = await run();
-      recordQuery(sql, performance.now() - t0, true);
-      return result;
-    } catch (err) {
-      recordQuery(sql, performance.now() - t0, false);
-      throw err;
-    }
-  };
-  const wrapQueryable = (q: Queryable): Queryable => ({
-    query: (text, params) => timed(text, () => q.query(text, params)),
-  });
-
-  return {
-    query: (text, params) => timed(text, () => db.query(text, params)),
-    exec: (sql) => timed(sql, () => db.exec(sql)),
-    transaction: (fn) => db.transaction((tx) => fn(wrapQueryable(tx))),
-  };
-}
-
 type FetchLike = typeof fetch;
 
 export async function flush(fetchImpl: FetchLike = fetch): Promise<boolean> {
@@ -319,10 +325,10 @@ export async function flush(fetchImpl: FetchLike = fetch): Promise<boolean> {
       }),
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) console.warn(`[telemetry] Pulse 가 ${res.status} 를 돌려줌 — 이 창의 지표 ${samples.length}개는 버린다`);
+    if (!res.ok) log.warn('Pulse 가 오류를 돌려줌 — 이 창의 지표는 버린다', { status: res.status, dropped: samples.length });
     return res.ok;
   } catch (err) {
-    console.warn('[telemetry] Pulse 전송 실패 —', err instanceof Error ? err.message : err);
+    log.warn('Pulse 전송 실패', { err });
     return false;
   }
 }

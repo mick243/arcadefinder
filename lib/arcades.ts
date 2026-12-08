@@ -1,5 +1,6 @@
 import { cacheReference } from './cache';
-import { arcadesWithMachines } from './typed-sql';
+import { canonicalSidoFor } from './region-cluster';
+import { arcadeSearchPage, arcadesWithMachines } from './typed-sql';
 import { getPrismaClient, num, TX_OPTIONS, type PrismaTx } from './prisma';
 import type { Arcade, ArcadeInput, ArcadeMachine, Machine, MachineGuess } from './types';
 
@@ -49,6 +50,8 @@ async function fetchArcades(params: {
   machineIds?: number[] | null;
   radiusKm?: number | null;
   arcadeId?: number | null;
+  /** 이 id 들만 — 쪽 하나를 집계할 때(pageArcades). 비어 있으면 필터 없음 */
+  ids?: number[] | null;
 }) {
   const prisma = await getPrismaClient();
   return prisma.$queryRawTyped(
@@ -59,8 +62,15 @@ async function fetchArcades(params: {
       params.machineIds ?? [],
       params.radiusKm ?? null,
       params.arcadeId ?? null,
+      params.ids ?? [],
     ),
   );
+}
+
+/** DATE 칸 → 'YYYY-MM-DD' (Prisma 는 Date 로 줍니다) */
+function dateOnly(v: Date | string | null | undefined): string | null {
+  if (!v) return null;
+  return typeof v === 'string' ? v.slice(0, 10) : v.toISOString().slice(0, 10);
 }
 
 function toArcade(row: ArcadeRow): Arcade {
@@ -76,6 +86,14 @@ function toArcade(row: ArcadeRow): Arcade {
     phone: row.phone,
     note: row.note,
     homepage: row.homepage ?? null,
+    hoursText: row.hours_text ?? null,
+    hoursSource: row.hours_source_url
+      ? {
+          title: row.hours_source_title ?? row.hours_source_url,
+          url: row.hours_source_url,
+          checked: dateOnly(row.hours_checked),
+        }
+      : null,
     // json_agg 는 파싱된 값으로 옵니다. 모양은 SQL 이 만든 그대로입니다.
     machines: (row.machines ?? []) as unknown as ArcadeMachine[],
     distanceKm: row.distance_km,
@@ -106,24 +124,77 @@ export interface ListArcadesParams {
  *
  * 8개 상한: 낱말 하나가 ILIKE 두 번이라, 상한이 없으면 공백 잔뜩인 입력이
  * 스캔 비용을 마음대로 키웁니다.
+ *
+ * 제어 문자는 공백으로 바꿉니다. 특히 NUL(`?q=%00`)은 PostgreSQL 이 UTF-8 텍스트에
+ * 아예 받지 않아(22021) 그대로 넘기면 500 이 됐습니다. 사람이 칠 일이 없는 글자라
+ * 거절하지 않고 낱말 경계로 취급합니다.
  */
 export function searchTokens(q: string | null | undefined): string[] | null {
   if (!q) return null;
-  const tokens = q.trim().split(/\s+/).filter(Boolean).slice(0, 8);
-  return tokens.length ? tokens : null;
+  const tokens = q.replace(/\p{Cc}/gu, ' ').trim().split(/\s+/).filter(Boolean).slice(0, 8);
+  if (!tokens.length) return null;
+  // 시·도 이름은 정식 이름도 함께 — "충남" 이 "충청남도 …" 주소에, "전라남도" 가 "전남광주통합특별시 …"
+  // 에 걸리게 (lib/region-cluster.ts canonicalSidoFor). 한 낱말 안의 대안은 SQL 이 OR 로 봅니다.
+  return tokens.map((t) => {
+    const sido = canonicalSidoFor(t);
+    return sido ? `${t}${ALT_SEPARATOR}${sido}` : t;
+  });
 }
 
-export async function listArcades(params: ListArcadesParams): Promise<Arcade[]> {
+/**
+ * 한 낱말 안의 대안을 가르는 글자 — SQL 쪽의 `string_to_array(t, chr(31))` 와 짝입니다.
+ * 제어 문자(U+001F)라 사람이 친 검색어에는 나올 수 없습니다(위에서 공백으로 바꿉니다).
+ */
+export const ALT_SEPARATOR = '\u001f';
+
+function filtersOf(params: ListArcadesParams) {
   const { q = null, machineIds = null, lat = null, lng = null, radiusKm = null } = params;
-  const rows = await fetchArcades({
+  return {
     lat,
     lng,
     tokens: searchTokens(q),
     // 같은 id 가 두 번 와도(?machines=1,1) SQL 이 중복을 빼고 셉니다.
     machineIds: machineIds && machineIds.length ? machineIds : null,
     radiusKm,
-  });
+  };
+}
+
+/** 조건에 맞는 오락실 전부 — 지도 목록(/api/arcades)이 씁니다 */
+export async function listArcades(params: ListArcadesParams): Promise<Arcade[]> {
+  const rows = await fetchArcades(filtersOf(params));
   return rows.map(toArcade);
+}
+
+export interface ArcadePage {
+  arcades: Arcade[];
+  /** 자르기 전 조건에 맞는 수. 범위 밖 쪽을 달라고 해 행이 없으면 null (그때는 셀 행이 없습니다) */
+  total: number | null;
+}
+
+/**
+ * 조건에 맞는 오락실의 **한 쪽** — 챗봇 도구(lib/chat-tools.ts)가 씁니다.
+ *
+ * listArcades 로 전부 받아 앞의 몇 개만 쓰면, 버릴 오락실의 기종·기체·컨디션까지 집계합니다
+ * (목표 규모에서 기종 하나로 찾으면 926곳 — 2026-09-28 실측 28.5ms). 그래서 두 번에 나눕니다:
+ *   1. prisma/sql/arcadeSearchPage.sql — 같은 조건으로 그 쪽의 id 와 전체 수만 (집계 없음)
+ *   2. arcadesWithMachines.sql — 그 id 들만 집계
+ * 두 SQL 의 조건 블록은 글자까지 같습니다(tests/typed-sql.test.ts). 순서도 listArcades 와 같습니다
+ * (거리 → 이름 → id). 쪽 나누기를 한 SQL 안에 넣는 방법은 지도 목록을 느리게 해 버렸습니다 —
+ * 그 SQL 머리말.
+ */
+export async function pageArcades(
+  params: ListArcadesParams,
+  page: { limit: number; offset: number },
+): Promise<ArcadePage> {
+  const f = filtersOf(params);
+  const prisma = await getPrismaClient();
+  const picked = await prisma.$queryRawTyped(
+    arcadeSearchPage(f.lat, f.lng, f.tokens ?? [], f.machineIds ?? [], f.radiusKm, null, [], page.limit, page.offset),
+  );
+  const total = picked[0]?.total_count ?? (page.offset === 0 ? 0 : null);
+  if (picked.length === 0) return { arcades: [], total };
+  const rows = await fetchArcades({ lat: f.lat, lng: f.lng, ids: picked.map((p) => p.id) });
+  return { arcades: rows.map(toArcade), total };
 }
 
 export async function getArcade(id: number): Promise<Arcade | null> {
@@ -218,9 +289,23 @@ export async function updateArcade(
 ): Promise<Arcade | null> {
   const prisma = await getPrismaClient();
   const updated = await prisma.$transaction(async (tx) => {
+    // 영업시간을 고치면 그때부터는 관리자 값입니다 — 나무위키에서 옮긴 원문 · 출처(migrate-085)를 비웁니다.
+    // 다른 칸만 고친 저장은 영업시간이 그대로 오므로 출처도 그대로 둡니다.
+    const before = await tx.arcades.findUnique({
+      where: { id },
+      select: { open_time: true, close_time: true, is_24h: true },
+    });
+    const hoursChanged =
+      !!before &&
+      (before.open_time !== input.openTime ||
+        before.close_time !== input.closeTime ||
+        before.is_24h !== input.is24h);
     const { count } = await tx.arcades.updateMany({
       where: { id },
       data: {
+        ...(hoursChanged
+          ? { hours_text: null, hours_source_title: null, hours_source_url: null, hours_checked: null }
+          : {}),
         name: input.name,
         address: input.address,
         lat: input.lat,

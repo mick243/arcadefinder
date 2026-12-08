@@ -137,6 +137,17 @@ export interface TierLevelOption {
   /** null = 난이도 미상 채보들의 칸 (화면에 `?`) — [[UNKNOWN_LEVEL]] 참고 */
   level: number | null;
   chartCount: number;
+  /**
+   * 이 레벨 안의 소수 이름별 채보 수('18' · '18.1' … 작은 순). **이름이 둘 이상일 때만** 있다 —
+   * 사볼 17~20 레벨. 공식이 18 과 18.1 을 다른 레벨로 보므로, 이 이름 하나하나가 서열표를 좁히는
+   * 필터가 된다 (보드의 칸 나누기는 그대로 정수 레벨).
+   */
+  labels?: { label: string; chartCount: number }[];
+}
+
+/** 이름('18' · '18.4')을 소수 한 자리로 — 정수 이름은 '18.0'. 소수 필터 · 칩 표시에 쓴다 */
+export function subLabelText(label: string): string {
+  return label.includes('.') ? label : `${label}.0`;
 }
 
 export interface ChartSummary {
@@ -155,6 +166,8 @@ export interface ChartSummary {
   difficulty: string | null;
   /** null = 난이도 미상 (UNKNOWN_LEVEL) */
   level: number | null;
+  /** 소수까지 적은 레벨 이름 — '18.4' · 소수가 없으면 '18'. level 은 이것을 내린 정수 */
+  levelLabel: string;
   voteCount: number;
   /** 투표가 없으면 null */
   avgVote: number | null;
@@ -200,6 +213,11 @@ export interface TierBoard {
   modeLabel: string | null;
   /** null = 난이도 미상 채보들의 보드 (UNKNOWN_LEVEL) */
   level: number | null;
+  /**
+   * 소수 필터 — 그 레벨 안에서 이 이름('18.4')의 채보만 담았다. null = 거르지 않음.
+   * 이때 groups · totalCharts 는 걸러진 채보끼리의 것이다 (공식이 18 과 18.4 를 다른 레벨로 본다).
+   */
+  sub: string | null;
   /** 최상 → 최하 순, 마지막에 개인차 / 특수패턴 / 미정 */
   groups: TierGroup[];
   totalCharts: number;
